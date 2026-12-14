@@ -1,6 +1,6 @@
 # Drive Importer for umbrelOS
 
-A home-screen app that finds apps on external drives and connects them in place, without copying their data. It can also move an installed app between the external and internal drives, and back up your file sharing settings.
+A home-screen app that finds apps on external drives and connects them in place, without copying their data. It can also move an installed app between the external and internal drives, put newly installed apps on a drive you choose, and back up your file sharing settings.
 
 This is an unofficial community app. It is not made or reviewed by Umbrel.
 
@@ -12,7 +12,7 @@ This is an unofficial community app. It is not made or reviewed by Umbrel.
 
 ## Use
 
-1. Open Drive Importer and sign in with your Umbrel password. It is kept only long enough to sign in. The session lives in memory and ends after 30 idle minutes.
+1. Open Drive Importer and sign in with your Umbrel password. It is kept only long enough to sign in. The session lives in memory and ends after 30 idle minutes, unless you choose a default drive (see below).
 2. Check the list. Genuine-looking apps are already ticked.
 3. Select **Connect**.
 
@@ -25,6 +25,19 @@ Under **Move apps between drives**, choose where the app should go. The app stop
 umbrelOS does the move. It copies the data, switches the app over, and only then removes the old copy, so the data exists in one place afterwards. A move is not a backup. Keep Umbrel on and the drive plugged in until it finishes.
 
 umbrelOS refuses to move an app onto the empty data folder left on the internal drive by an install. The importer puts that unused folder in the Trash first.
+
+## Choose where new apps go
+
+Under **Default location for new apps**, choose a drive and select **Save**. Apps you install from the App Store afterwards move to that drive by themselves.
+
+umbrelOS has no setting for this and always installs to the internal drive. Drive Importer notices each new app, waits 2 minutes after it has started so its first setup can finish, and then uses the umbrelOS mover. The app restarts once. Wait for the move before you put a lot of data into a new app.
+
+- Apps that were already installed stay where they are, and an app you move by hand is not moved again.
+- Apps that umbrelOS cannot run from a drive stay on the internal drive.
+- If the drive already has a folder with the app's name, nothing is moved or overwritten.
+- If the drive is unplugged, the app moves when it is back.
+
+To keep working after a restart, Drive Importer stays signed in while a default drive is set. It saves its Umbrel session, never your password, in `data/session.json`, readable only by the app and by umbrelOS itself, and left out of Umbrel backups. That session has the same access as your Umbrel login. Signing out or choosing **Internal drive** deletes it. After signing out, new apps wait on the internal drive until you sign in again.
 
 ## Back up file sharing settings
 

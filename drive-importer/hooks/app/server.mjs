@@ -1,20 +1,41 @@
 import {readFileSync} from 'node:fs'
 import http from 'node:http'
 
+import {createDefaultDrive} from './default-drive.mjs'
 import {createImporter} from './importer.mjs'
 import {createSharing} from './sharing.mjs'
+import {createStorage} from './storage.mjs'
 import {Umbrel} from './umbrel.mjs'
 
 const IDLE_SIGN_OUT_MS = 30 * 60 * 1000
+// umbrelOS ends a session after 7 days without renewal.
+const RENEW_MS = 12 * 60 * 60 * 1000
 const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 
-export function createServer({umbrelUrl, pollMs}) {
+export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, settleMs}) {
 	const umbrel = new Umbrel(umbrelUrl)
 	const importer = createImporter({umbrel, knownApps: JSON.parse(file('known-apps.json')), pollMs})
 	const sharing = createSharing({umbrel})
+	const storage = createStorage(dataFolder)
+	const defaultDrive = createDefaultDrive({umbrel, importer, storage, settleMs})
 	const page = file('index.html')
 	let job = null
 	let lastUsed = Date.now()
+	let lastRenewed = 0
+
+	// The session is written down only while a default drive needs it.
+	const saveSession = () => {
+		if (defaultDrive.enabled && umbrel.signedIn) storage.write('session', umbrel.session)
+		else storage.remove('session')
+	}
+	if (defaultDrive.enabled) umbrel.session = storage.read('session')
+
+	const finishJob = () => {
+		// The person just chose where these go, so the default must not move them.
+		defaultDrive.markKnown(...job.items.map(({id}) => id))
+		job.running = false
+		lastUsed = Date.now()
+	}
 
 	const runJob = async (apps, provided) => {
 		for (const app of apps) {
@@ -28,8 +49,7 @@ export function createServer({umbrelUrl, pollMs}) {
 				Object.assign(item, {status: 'failed', error: error.message})
 			}
 		}
-		job.running = false
-		lastUsed = Date.now()
+		finishJob()
 	}
 
 	const runMove = async (app, target) => {
@@ -40,27 +60,29 @@ export function createServer({umbrelUrl, pollMs}) {
 		} catch (error) {
 			Object.assign(item, {status: 'failed', error: error.message})
 		}
-		job.running = false
-		lastUsed = Date.now()
+		finishJob()
 	}
 
 	const assertIdle = () => {
+		if (defaultDrive.moving) throw new Error(`Wait until ${defaultDrive.moving.name} has moved to ${defaultDrive.name}`)
 		if (job?.running) throw new Error('Wait until the current job finishes')
 	}
 
 	const routes = {
-		'GET /api/status': async () => ({signedIn: umbrel.signedIn, job}),
+		'GET /api/status': async () => ({signedIn: umbrel.signedIn, job, defaultDrive: defaultDrive.name}),
 		'POST /api/sign-in': async ({password, code}) => {
 			if (typeof password !== 'string' || !password) throw new Error('Enter your Umbrel password')
 			await umbrel.signIn(password, code || undefined).catch((error) => {
 				if (error.message !== 'Incorrect password') throw error
 				throw new Error('Umbrel does not accept this password. Use the one for your Umbrel owner account, which is not the same as your Nextcloud password.')
 			})
+			saveSession()
 			return {}
 		},
 		'POST /api/sign-out': async () => {
 			assertIdle()
 			await umbrel.signOut()
+			storage.remove('session')
 			job = null
 			return {}
 		},
@@ -99,6 +121,14 @@ export function createServer({umbrelUrl, pollMs}) {
 			}
 			void runMove(app, target.path)
 			return {job}
+		},
+		'GET /api/default-drive': async () => defaultDrive.status(),
+		'POST /api/default-drive': async ({filesystemUuid}) => {
+			assertIdle()
+			if (filesystemUuid !== null && typeof filesystemUuid !== 'string') throw new Error('Choose a drive')
+			await defaultDrive.set(filesystemUuid)
+			saveSession()
+			return defaultDrive.status()
 		},
 		'GET /api/sharing': async () => sharing.status(),
 		'POST /api/sharing/backup': async (input) => sharing.backup(input),
@@ -148,15 +178,46 @@ export function createServer({umbrelUrl, pollMs}) {
 	})
 
 	const idleTimer = setInterval(() => {
-		if (!job?.running && Date.now() - lastUsed > IDLE_SIGN_OUT_MS) void umbrel.signOut()
+		if (!job?.running && !defaultDrive.enabled && Date.now() - lastUsed > IDLE_SIGN_OUT_MS) void umbrel.signOut()
 	}, 60_000)
 	idleTimer.unref()
-	server.on('close', () => clearInterval(idleTimer))
+
+	let checking = false
+	const checkTimer = setInterval(async () => {
+		if (checking || job?.running || !defaultDrive.enabled || !umbrel.signedIn) return
+		checking = true
+		try {
+			if (Date.now() - lastRenewed > RENEW_MS) {
+				await umbrel.mutate('user.renewToken')
+				lastRenewed = Date.now()
+			}
+			await defaultDrive.check()
+		} catch (error) {
+			// Umbrel may be restarting. The next check tries again.
+			if (!error.unreachable) console.error(error.message)
+			if (!umbrel.signedIn) storage.remove('session')
+		} finally {
+			checking = false
+		}
+	}, checkMs)
+	checkTimer.unref()
+	server.on('close', () => {
+		clearInterval(idleTimer)
+		clearInterval(checkTimer)
+	})
 	return server
 }
 
 if (process.argv[1] === new URL(import.meta.url).pathname) {
-	const server = createServer({umbrelUrl: process.env.UMBREL_URL})
+	const server = createServer({umbrelUrl: process.env.UMBREL_URL, dataFolder: process.env.DATA_FOLDER})
+	const storage = createStorage(process.env.DATA_FOLDER)
+	try {
+		storage.write('write-test', true)
+		storage.remove('write-test')
+		console.log('Settings folder is writable')
+	} catch (error) {
+		console.error(`Settings cannot be saved: ${error.message}`)
+	}
 	server.listen(3000, () => console.log('Drive Importer is ready'))
 	for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => process.exit(0))
 }

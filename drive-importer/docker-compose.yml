@@ -16,7 +16,10 @@ services:
     # umbrelOS app updates only copy certain paths. "hooks" is one of them.
     volumes:
       - ${APP_DATA_DIR}/hooks/app:/app:ro
+      # Created by hooks/pre-start.
+      - ${APP_DATA_DIR}/data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
       UMBREL_URL: "http://host.docker.internal"
+      DATA_FOLDER: "/data"

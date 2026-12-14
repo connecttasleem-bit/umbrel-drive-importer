@@ -1,4 +1,4 @@
-// A small client for Umbrel's own API. It holds the session in memory only.
+// A small client for Umbrel's own API. It never stores the password.
 import http from 'node:http'
 
 export class Umbrel {
@@ -11,6 +11,16 @@ export class Umbrel {
 
 	get signedIn() {
 		return this.#token !== null
+	}
+
+	// The session, so it can outlive a restart when the person asked for that.
+	get session() {
+		return this.signedIn ? {token: this.#token, cookie: this.#cookie} : null
+	}
+
+	set session(session) {
+		this.#token = session?.token ?? null
+		this.#cookie = session?.cookie ?? null
 	}
 
 	// node:http has no response timeout, which matters because installs are slow.

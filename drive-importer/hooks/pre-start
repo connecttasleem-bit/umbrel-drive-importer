@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# App updates do not copy a "data" folder, and Docker would create a missing one
+# owned by root. Create it here so the app, which runs as 1000:1000, can write.
+set -euo pipefail
+
+mkdir -p "${APP_DATA_DIR}/data"
+chown 1000:1000 "${APP_DATA_DIR}/data"
+chmod 700 "${APP_DATA_DIR}/data"

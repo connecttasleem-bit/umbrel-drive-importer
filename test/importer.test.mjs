@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import {mkdtempSync, readdirSync, readFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {after, test} from 'node:test'
 
 import {createServer} from '../drive-importer/hooks/app/server.mjs'
@@ -10,9 +13,15 @@ after(() => servers.forEach((server) => { server.closeAllConnections(); server.c
 
 async function start(options) {
 	const {state, server} = fakeUmbrel(options)
-	const app = createServer({umbrelUrl: await listen(server), pollMs: 20})
+	servers.push(server)
+	return {state, ...(await open(await listen(server)))}
+}
+
+// Starts Drive Importer. Call it again with the same folder to act as a restart.
+async function open(umbrelUrl, dataFolder) {
+	const app = createServer({umbrelUrl, pollMs: 20, checkMs: 20, settleMs: 100, dataFolder})
 	const base = await listen(app)
-	servers.push(server, app)
+	servers.push(app)
 	const request = async (method, path, body, headers = {'X-Drive-Importer': '1'}) => {
 		const response = await fetch(base + path, {method, headers, body: body && JSON.stringify(body)})
 		return {status: response.status, ...(await response.json())}
@@ -29,7 +38,8 @@ async function start(options) {
 	}
 	const connect = (paths) => runJob('/api/connect', {paths})
 	const move = (id, to) => runJob('/api/move', {id, to})
-	return {state, request, signIn, connect, move}
+	const restart = async (folder) => { await new Promise((resolve) => { app.closeAllConnections(); app.close(resolve) }); return open(umbrelUrl, folder) }
+	return {request, signIn, connect, move, restart}
 }
 
 const NEXTCLOUD = ['/External/Testing/nextcloud', '/External/Testing/nextcloud/nextcloud', '/External/Testing/nextcloud/db']
@@ -247,4 +257,99 @@ test('opens only real backups', async () => {
 	const none = await start({folders: ['/External/Testing/media']})
 	await none.signIn()
 	assert.match((await none.request('POST', '/api/sharing/backup', {drive: DRIVE})).error, /nothing to back up/)
+})
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const until = async (check) => { for (let i = 0; i < 100; i++) { if (await check()) return; await wait(20) } assert.fail('timed out') }
+// What installing from the App Store leaves behind.
+const installFromStore = (state, id, status = 'ready') => { state.folders.add(`/Apps/${id}`); state.installed[id] = null; state.states[id] = status; state.files[`/Apps/${id}/data/db/new`] = id }
+const ON_INTERNAL = {folders: ['/External/Testing/media'], files: {'/Apps/nextcloud/data/db/rows': 'mine'}, installed: {nextcloud: null}}
+const setDefault = (request, filesystemUuid = UUID) => request('POST', '/api/default-drive', {filesystemUuid})
+
+test('moves only newly installed apps to the default drive, after their first start', async () => {
+	const {state, signIn, request} = await start(ON_INTERNAL)
+	await signIn()
+	assert.deepEqual((await setDefault(request)).drive, {filesystemUuid: UUID, name: 'Testing'})
+	installFromStore(state, 'dumbpad', 'installing')
+	await wait(250)
+	assert.deepEqual(state.changes, [])
+	state.states.dumbpad = 'ready'
+	await wait(50)
+	assert.deepEqual(state.changes, [])
+	assert.deepEqual((await request('GET', '/api/default-drive')).waiting.map(({id}) => id), ['dumbpad'])
+	await until(() => state.installed.dumbpad === '/External/Testing/dumbpad')
+	await wait(200)
+	assert.equal(state.installed.nextcloud, null)
+	assert.deepEqual(state.changes, ['move /Apps/dumbpad/data /External/Testing/dumbpad'])
+	assert.equal((await request('GET', '/api/default-drive')).recent[0].status, 'moved')
+})
+
+test('leaves an app where it is when the default cannot be used', async () => {
+	const {state, signIn, request} = await start({...ON_INTERNAL, files: {...ON_INTERNAL.files, '/External/Testing/dumbpad/old': 'keep'}})
+	await signIn()
+	await setDefault(request)
+	installFromStore(state, 'dumbpad')
+	installFromStore(state, 'not-supported')
+	await until(async () => (await request('GET', '/api/default-drive')).recent.length === 2)
+	const {recent} = await request('GET', '/api/default-drive')
+	assert.match(recent.find(({id}) => id === 'dumbpad').error, /already has a folder named dumbpad/)
+	assert.equal(recent.find(({id}) => id === 'not-supported').status, 'unsupported')
+	assert.equal(state.files['/External/Testing/dumbpad/old'], 'keep')
+	assert.deepEqual(state.changes, [])
+})
+
+test('waits for an unplugged default drive, and does not undo a manual move', async () => {
+	const {state, signIn, request, move} = await start(ON_INTERNAL)
+	await signIn()
+	await setDefault(request)
+	state.drives = false
+	installFromStore(state, 'dumbpad')
+	await wait(250)
+	assert.equal((await request('GET', '/api/default-drive')).connected, false)
+	assert.equal(state.installed.dumbpad, null)
+	state.drives = true
+	await until(() => state.installed.dumbpad)
+	await until(async () => (await request('GET', '/api/default-drive')).moving === null)
+	const [item] = await move('dumbpad', null)
+	assert.equal(item.status, 'done', item.error)
+	await wait(250)
+	assert.equal(state.installed.dumbpad, null)
+})
+
+test('the default survives a restart, and turning it off forgets the session', async () => {
+	const folder = mkdtempSync(join(tmpdir(), 'drive-importer-'))
+	const first = await start(ON_INTERNAL)
+	const second = await first.restart(folder)
+	await second.signIn()
+	assert.deepEqual(readdirSync(folder), [])
+	await setDefault(second.request)
+	assert.deepEqual(readdirSync(folder).sort(), ['default-drive.json', 'session.json'])
+	assert.ok(!readFileSync(join(folder, 'session.json'), 'utf8').includes('test-password'))
+
+	// Installed while Drive Importer was not running.
+	const third = await second.restart(folder)
+	installFromStore(first.state, 'dumbpad')
+	assert.equal((await third.request('GET', '/api/status')).signedIn, true)
+	await until(async () => (await third.request('GET', '/api/default-drive')).recent[0]?.status === 'moved')
+	assert.equal(first.state.renewed, true)
+
+	await setDefault(third.request, null)
+	assert.deepEqual(readdirSync(folder), [])
+	installFromStore(first.state, 'bitcoin')
+	await wait(250)
+	assert.equal(first.state.installed.bitcoin, null)
+})
+
+test('signing out pauses the default until the next sign-in', async () => {
+	const {state, signIn, request} = await start(ON_INTERNAL)
+	await signIn()
+	await setDefault(request)
+	await request('POST', '/api/sign-out')
+	const {signedIn, defaultDrive} = await request('GET', '/api/status')
+	assert.deepEqual([signedIn, defaultDrive], [false, 'Testing'])
+	installFromStore(state, 'dumbpad')
+	await wait(250)
+	assert.equal(state.installed.dumbpad, null)
+	await signIn()
+	await until(() => state.installed.dumbpad)
 })

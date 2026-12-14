@@ -23,13 +23,15 @@
 	.panel { padding: 16px; }
 	.panel strong, .panel small { display: block; }
 	.panel small { color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+	.panel fieldset { border: 0; margin: 0; padding: 0; }
+	.panel legend { font-weight: 600; padding: 0; }
 	.panel p { font-size: 14px; margin: 8px 0 0; }
 	.panel .actions { margin: 14px 0 0; }
 	.panel .check { margin-top: 12px; font-size: 14px; overflow-wrap: anywhere; }
 	.panel .field { display: grid; gap: 6px; max-width: 360px; margin-top: 12px; font-size: 14px; font-weight: 600; }
 	label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
 	.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
-	input:not([type=checkbox]) { font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); width: 100%; }
+	input:not([type=checkbox]):not([type=radio]) { font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); width: 100%; }
 	ul { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
 	li + li { border-top: 1px solid var(--line); }
 	.row { display: grid; grid-template-columns: 22px 44px 1fr auto; gap: 14px; align-items: center; padding: 14px 16px; }
@@ -52,7 +54,7 @@
 <body>
 <main>
 	<h1>Drive Importer</h1>
-	<p id="intro">Connect apps that are already on your external drive, move apps between drives, and back up your file sharing settings.</p>
+	<p id="intro">Connect apps that are already on your external drive, move apps between drives, choose where new apps go, and back up your file sharing settings.</p>
 	<p id="error" class="bad" role="alert" hidden></p>
 	<section id="view" aria-live="polite"></section>
 </main>
@@ -82,7 +84,7 @@ async function api(method, path, body) {
 const icon = (app) => el('img', {src: app.icon, alt: '', onerror() { this.style.visibility = 'hidden' }})
 const openLink = (app) => el('a', {href: `${location.protocol}//${location.hostname}:${app.port}${app.urlPath || ''}`, target: '_blank', rel: 'noopener', textContent: 'Open', ariaLabel: `Open ${app.name}`})
 
-function showSignIn(message) {
+function showSignIn(message, defaultDrive) {
 	fail(message)
 	const password = el('input', {type: 'password', required: true, autocomplete: 'current-password'})
 	const code = el('input', {inputMode: 'numeric', autocomplete: 'one-time-code'})
@@ -109,6 +111,7 @@ function showSignIn(message) {
 	}
 	view.replaceChildren(
 		el('p', {textContent: 'Connecting apps needs your Umbrel login. The password is used once to sign in and is never saved.'}),
+		defaultDrive ? el('p', {className: 'note', textContent: `New apps are not moving to ${defaultDrive} because you are signed out. Sign in to continue.`}) : '',
 		form)
 	password.focus()
 }
@@ -133,15 +136,16 @@ async function scan() {
 	try {
 		result = await api('GET', '/api/scan')
 	} catch (error) {
-		if (error.signedIn === false) return showSignIn('Your session ended. Sign in again.')
+		if (error.signedIn === false) return showSignIn('Your session ended. Sign in again.', (await api('GET', '/api/status').catch(() => null))?.defaultDrive)
 		view.replaceChildren(button('Scan again', scan, true))
 		return fail(error.message)
 	}
 	const {drives, apps, movable, truncated} = result
-	const signOut = button('Sign out', async () => { try { await api('POST', '/api/sign-out'); showSignIn() } catch (error) { fail(error.message) } })
+	const signOut = button('Sign out', async () => { try { await api('POST', '/api/sign-out'); showSignIn('', (await api('GET', '/api/status')).defaultDrive) } catch (error) { fail(error.message) } })
 	if (drives.length === 0 || apps.length === 0) {
 		view.replaceChildren(
 			el('p', {textContent: drives.length === 0 ? 'No external drive is connected to your Umbrel.' : `No apps were found on ${drives.map(({name}) => name).join(', ')}.`}),
+			...defaultSection(),
 			...moveSection(movable),
 			...sharingSection(drives),
 			el('div', {className: 'actions'}, button('Scan again', scan, true), signOut))
@@ -188,6 +192,7 @@ async function scan() {
 	view.replaceChildren(...groups,
 		...(truncated ? [el('p', {textContent: 'This drive has many folders, so only part of it was scanned.'})] : []),
 		...(boxes.size ? [el('div', {className: 'actions'}, connectButton)] : []),
+		...defaultSection(),
 		...moveSection(movable),
 		...sharingSection(drives),
 		el('div', {className: 'actions'}, button('Scan again', scan), signOut),
@@ -232,6 +237,75 @@ function moveSection(movable) {
 		for (const [id, detail] of details) if (sizes[id]) detail.textContent += `, ${size(sizes[id])}`
 	}, () => {})
 	return [el('h2', {textContent: 'Move apps between drives'}), el('ul', {}, ...rows)]
+}
+
+function defaultSection() {
+	const panel = el('li', {className: 'panel'}, el('small', {textContent: 'Checking the default location'}))
+	const activity = el('div')
+	let saved = null
+
+	const showActivity = ({drive, connected, waiting, moving, recent}) => {
+		const line = (text, className = '') => el('small', {className, textContent: text})
+		const outcomes = {
+			moved: (app) => line(`${app.name} moved to ${app.drive}`, 'good'),
+			unsupported: (app) => line(`${app.name} stays on the internal drive. umbrelOS cannot run it from an external drive.`),
+			failed: (app) => line(`${app.name} was not moved. ${app.error}`, 'bad'),
+		}
+		const lines = [
+			drive && !connected ? line(`${drive.name} is not connected. New apps stay on the internal drive until it is.`, 'bad') : null,
+			moving ? line(`Moving ${moving.name} to ${drive.name}${moving.progress ? ` (${moving.progress}%)` : ''}`) : null,
+			...waiting.map((app) => line(`${app.name} will move to ${drive.name} when its first start has finished`)),
+			...recent.map((app) => outcomes[app.status](app)),
+		].filter(Boolean)
+		const text = lines.map((node) => node.textContent).join('|')
+		if (activity.dataset.text === text) return
+		activity.dataset.text = text
+		activity.style.marginTop = lines.length ? '12px' : ''
+		activity.replaceChildren(...lines)
+	}
+
+	const showForm = (status) => {
+		saved = status.drive?.filesystemUuid ?? null
+		const choices = [{name: 'Internal drive', filesystemUuid: null}, ...status.drives]
+		if (status.drive && !status.drives.some(({filesystemUuid}) => filesystemUuid === saved)) choices.push(status.drive)
+		let selected = saved
+		const save = button('Save', async () => {
+			save.disabled = true
+			fail()
+			try {
+				const next = await api('POST', '/api/default-drive', {filesystemUuid: selected})
+				showForm(next)
+				panel.append(el('small', {className: 'good', role: 'status', textContent: next.drive ? `Saved. New apps will move to ${next.drive.name}.` : 'Saved. New apps stay on the internal drive.'}))
+			} catch (error) {
+				fail(error.message)
+				save.disabled = false
+			}
+		}, true)
+		save.disabled = true
+		const help = el('p', {textContent: 'umbrelOS always installs to the internal drive first. Drive Importer moves each new app about 2 minutes after it has started, and the app restarts once. So that this works after a restart, Drive Importer stays signed in and keeps its session, not your password, on this Umbrel.'})
+		help.hidden = selected === null
+		const rows = choices.map(({name, filesystemUuid}) => {
+			const radio = el('input', {type: 'radio', name: 'default-drive', checked: filesystemUuid === saved, onchange() {
+				selected = filesystemUuid
+				help.hidden = selected === null
+				save.disabled = selected === saved
+			}})
+			return el('label', {className: 'check'}, radio, name)
+		})
+		panel.replaceChildren(
+			el('fieldset', {}, el('legend', {textContent: 'Put new apps on'}), ...rows),
+			help, activity, el('div', {className: 'actions'}, save))
+		showActivity(status)
+	}
+
+	const load = () => api('GET', '/api/default-drive')
+	const refresh = async () => {
+		if (!panel.isConnected) return
+		if (saved !== null) await load().then(showActivity, () => {})
+		setTimeout(refresh, 5000)
+	}
+	load().then((status) => { showForm(status); setTimeout(refresh, 5000) }, (error) => panel.replaceChildren(el('small', {className: 'bad', textContent: error.message})))
+	return [el('h2', {textContent: 'Default location for new apps'}), el('ul', {}, panel)]
 }
 
 function sharingSection(drives) {
@@ -365,7 +439,7 @@ async function watch() {
 		return setTimeout(watch, 3000)
 	}
 	fail()
-	if (!state.job) return state.signedIn ? scan() : showSignIn()
+	if (!state.job) return state.signedIn ? scan() : showSignIn('', state.defaultDrive)
 	const {type, to, running, items} = state.job
 	const moving = type === 'move'
 	const labels = moving
@@ -395,7 +469,7 @@ async function watch() {
 	if (running) setTimeout(watch, 1500)
 }
 
-api('GET', '/api/status').then((state) => (state.job ? watch() : state.signedIn ? scan() : showSignIn()), (error) => fail(error.message))
+api('GET', '/api/status').then((state) => (state.job ? watch() : state.signedIn ? scan() : showSignIn('', state.defaultDrive)), (error) => fail(error.message))
 </script>
 </body>
 </html>
