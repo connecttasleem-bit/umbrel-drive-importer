@@ -20,7 +20,14 @@
 	:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 	form { display: grid; gap: 14px; max-width: 360px; margin-top: 24px; }
 	form label { display: grid; gap: 6px; font-weight: 600; font-size: 14px; }
-	form label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+	.panel { padding: 16px; }
+	.panel strong, .panel small { display: block; }
+	.panel small { color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+	.panel p { font-size: 14px; margin: 8px 0 0; }
+	.panel .actions { margin: 14px 0 0; }
+	.panel .check { margin-top: 12px; font-size: 14px; overflow-wrap: anywhere; }
+	.panel .field { display: grid; gap: 6px; max-width: 360px; margin-top: 12px; font-size: 14px; font-weight: 600; }
+	label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
 	.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 	input:not([type=checkbox]) { font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); width: 100%; }
 	ul { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
@@ -45,7 +52,7 @@
 <body>
 <main>
 	<h1>Drive Importer</h1>
-	<p id="intro">Connect apps that are already on your external drive, or move an app between drives.</p>
+	<p id="intro">Connect apps that are already on your external drive, move apps between drives, and back up your file sharing settings.</p>
 	<p id="error" class="bad" role="alert" hidden></p>
 	<section id="view" aria-live="polite"></section>
 </main>
@@ -59,7 +66,7 @@ const el = (tag, props = {}, ...children) => {
 	return node
 }
 const button = (text, onclick, main) => el('button', {textContent: text, type: 'button', className: main ? 'main' : '', onclick})
-const fail = (message) => { errorBox.textContent = message || ''; errorBox.hidden = !message }
+const fail = (message) => { errorBox.textContent = message || ''; errorBox.hidden = !message; if (message) errorBox.scrollIntoView({block: 'center'}) }
 
 async function api(method, path, body) {
 	const response = await fetch(path, {
@@ -136,6 +143,7 @@ async function scan() {
 		view.replaceChildren(
 			el('p', {textContent: drives.length === 0 ? 'No external drive is connected to your Umbrel.' : `No apps were found on ${drives.map(({name}) => name).join(', ')}.`}),
 			...moveSection(movable),
+			...sharingSection(drives),
 			el('div', {className: 'actions'}, button('Scan again', scan, true), signOut))
 		return
 	}
@@ -181,6 +189,7 @@ async function scan() {
 		...(truncated ? [el('p', {textContent: 'This drive has many folders, so only part of it was scanned.'})] : []),
 		...(boxes.size ? [el('div', {className: 'actions'}, connectButton)] : []),
 		...moveSection(movable),
+		...sharingSection(drives),
 		el('div', {className: 'actions'}, button('Scan again', scan), signOut),
 		warning())
 }
@@ -223,6 +232,126 @@ function moveSection(movable) {
 		for (const [id, detail] of details) if (sizes[id]) detail.textContent += `, ${size(sizes[id])}`
 	}, () => {})
 	return [el('h2', {textContent: 'Move apps between drives'}), el('ul', {}, ...rows)]
+}
+
+function sharingSection(drives) {
+	if (drives.length === 0) return []
+	const card = el('ul', {}, el('li', {className: 'panel'}, el('small', {textContent: 'Checking shared folders'})))
+	const check = (label, checked) => {
+		const box = el('input', {type: 'checkbox', checked})
+		return {box, row: el('label', {className: 'check'}, box, label)}
+	}
+	const secret = (label, autocomplete) => {
+		const input = el('input', {type: 'password', autocomplete})
+		return {input, row: el('label', {className: 'field', hidden: true}, label, input)}
+	}
+
+	async function load(message) {
+		let status
+		try {
+			status = await api('GET', '/api/sharing')
+		} catch (error) {
+			return card.replaceChildren(el('li', {className: 'panel'}, el('small', {className: 'bad', textContent: error.message})))
+		}
+		const {shares, backups} = status
+		const panel = el('div')
+		const backupButton = button('Back up', showBackup)
+		backupButton.disabled = shares.length === 0
+		card.replaceChildren(
+			el('li', {className: 'panel'},
+				el('strong', {textContent: shares.length === 0 ? 'No folders are shared' : shares.length === 1 ? '1 shared folder' : `${shares.length} shared folders`}),
+				...(shares.length ? shares.map((path) => el('small', {textContent: path})) : [el('small', {textContent: 'Share a folder in Files first. Then you can back up the settings here.'})]),
+				...(message ? [el('small', {className: 'good', role: 'status', textContent: message})] : []),
+				panel),
+			...backups.map((backup) => {
+				const details = el('div')
+				const restoreButton = button('Restore', () => showRestore(backup, details, restoreButton))
+				return el('li', {className: 'panel'},
+					el('strong', {textContent: `Backup from ${new Date(backup.createdAt).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}`}),
+					el('small', {textContent: `On ${backup.drive}`}),
+					details,
+					el('div', {className: 'actions'}, restoreButton))
+			}))
+		const reset = () => panel.replaceChildren(el('div', {className: 'actions'}, backupButton))
+		reset()
+
+		function showBackup() {
+			const include = check('Also save the sharing password', false)
+			const passphrase = secret('Choose a passphrase, at least 8 characters', 'new-password')
+			const help = el('p', {hidden: true, textContent: 'The password is encrypted with this passphrase. You need it to restore the password, and it cannot be recovered.'})
+			include.box.onchange = () => { passphrase.row.hidden = help.hidden = !include.box.checked }
+			panel.replaceChildren(include.row, passphrase.row, help, el('div', {className: 'actions'},
+				...drives.map((drive) => {
+					const save = button(`Save to ${drive.name}`, async () => {
+						save.disabled = true
+						fail()
+						try {
+							await api('POST', '/api/sharing/backup', {drive: drive.path, ...(include.box.checked ? {passphrase: passphrase.input.value} : {})})
+							await load('Backup saved')
+						} catch (error) {
+							fail(error.message)
+							save.disabled = false
+						}
+					}, true)
+					return save
+				}),
+				button('Cancel', reset)))
+		}
+	}
+
+	async function showRestore(backup, details, restoreButton) {
+		restoreButton.disabled = true
+		fail()
+		let preview
+		try {
+			preview = await api('POST', '/api/sharing/preview', {path: backup.path})
+		} catch (error) {
+			restoreButton.disabled = false
+			return fail(error.message)
+		}
+		const notes = {shared: 'already shared', missing: 'folder not found'}
+		const folders = preview.folders.map(({path, status}) => {
+			const item = check(notes[status] ? `${path} (${notes[status]})` : path, status === 'ready')
+			item.box.disabled = status !== 'ready'
+			return {path, ...item}
+		})
+		const include = check('Also restore the sharing password', false)
+		const passphrase = secret('Passphrase for this backup', 'off')
+		const help = el('p', {hidden: true, textContent: 'This replaces the current sharing password and disconnects computers that are using it.'})
+		const start = button('Restore selected', async () => {
+			start.disabled = true
+			fail()
+			try {
+				const {results, passwordRestored} = await api('POST', '/api/sharing/restore', {
+					path: backup.path,
+					folders: folders.filter(({box}) => box.checked).map(({path}) => path),
+					...(include.box.checked ? {passphrase: passphrase.input.value} : {}),
+				})
+				const failed = results.filter(({ok}) => !ok)
+				const count = results.length - failed.length
+				const parts = [
+					...(results.length ? [`${count} ${count === 1 ? 'folder' : 'folders'} restored`] : []),
+					...(passwordRestored ? ['sharing password restored'] : []),
+				]
+				await load(parts.join(', '))
+				if (failed.length) fail(failed.map(({path, error}) => `${path}: ${error}`).join('. '))
+			} catch (error) {
+				fail(error.message)
+				update()
+			}
+		}, true)
+		const update = () => { start.disabled = !include.box.checked && !folders.some(({box}) => box.checked) }
+		for (const {box} of folders) box.onchange = update
+		include.box.onchange = () => { passphrase.row.hidden = help.hidden = !include.box.checked; update() }
+		const close = () => { details.replaceChildren(); restoreButton.hidden = false; restoreButton.disabled = false }
+		restoreButton.hidden = true
+		details.replaceChildren(...folders.map(({row}) => row), ...(preview.hasPassword ? [include.row, passphrase.row, help] : []),
+			el('div', {className: 'actions'}, start, button('Cancel', close)))
+		update()
+	}
+
+	load()
+	return [el('h2', {textContent: 'File sharing settings'}), card]
 }
 
 const warning = () => el('p', {className: 'note', textContent: 'Do not uninstall a connected app to disconnect it. umbrelOS deletes the app\u2019s data on the drive when you uninstall.'})

@@ -6,8 +6,8 @@ export const UUID = 'uuid-1'
 // records every change, so tests can prove the drive is never written to.
 const GB = 1024 ** 3
 
-export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = {}, failInstall = [], supported = true, ignoreLink = false, free = 100 * GB, dropMove = false}) {
-	const state = {folders: new Set(folders), files: {...files}, installed: {...installed}, changes: []}
+export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = {}, failInstall = [], supported = true, ignoreLink = false, free = 100 * GB, dropMove = false, shares = [], sharePassword = 'old-share-password'}) {
+	const state = {folders: new Set(folders), files: {...files}, installed: {...installed}, changes: [], shares: [...shares], sharePassword}
 	const store = ['nextcloud', 'dumbpad', 'bitcoin', 'electrs', 'not-supported'].map((id) => ({id, name: id, icon: '', version: '1', dependencies: dependencies[id] ?? []}))
 	const children = (path) => {
 		const result = new Map()
@@ -25,7 +25,19 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 	}
 	const call = {
 		'files.externalDevices': () => [{partitions: [{mountpoints: ['/External/Testing'], filesystemUuid: UUID, supportsAppDataRoot: supported}]}],
-		'files.list': ({path}) => ({files: children(path)}),
+		'files.list': ({path}) => {
+			const files = children(path)
+			if (files.length === 0 && !state.folders.has(path) && path !== '/External/Testing') throw new Error('[does-not-exist]')
+			return {files}
+		},
+		'files.shares': () => state.shares.map((path) => ({path})),
+		'files.sharePassword': () => state.sharePassword,
+		'files.setSharePassword': ({password}) => { state.sharePassword = password },
+		'files.addShare': ({path}) => {
+			if (state.shares.includes(path)) throw new Error('[share-already-exists]')
+			if (path.startsWith('/Apps')) throw new Error('[operation-not-allowed]')
+			state.shares.push(path)
+		},
 		'appStore.registry': () => [{apps: store}],
 		'apps.list': () => Object.entries(state.installed).map(([id, location]) => ({id, name: id, icon: '', state: 'ready', port: 8000, storage: {dataRoot: {location, status: 'available', canMoveExternally: true}}})),
 		'apps.state': ({appId}) => ({state: appId in state.installed ? 'ready' : 'not-installed', progress: 0}),

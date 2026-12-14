@@ -1,6 +1,6 @@
 # Drive Importer for umbrelOS
 
-A home-screen app that finds apps on external drives and connects them in place, without copying their data. It can also move an installed app between the external and internal drives.
+A home-screen app that finds apps on external drives and connects them in place, without copying their data. It can also move an installed app between the external and internal drives, and back up your file sharing settings.
 
 This is an unofficial community app. It is not made or reviewed by Umbrel.
 
@@ -25,6 +25,14 @@ Under **Move apps between drives**, choose where the app should go. The app stop
 umbrelOS does the move. It copies the data, switches the app over, and only then removes the old copy, so the data exists in one place afterwards. A move is not a backup. Keep Umbrel on and the drive plugged in until it finishes.
 
 umbrelOS refuses to move an app onto the empty data folder left on the internal drive by an install. The importer puts that unused folder in the Trash first.
+
+## Back up file sharing settings
+
+Under **File sharing settings**, choose **Back up** to save the list of folders you share on your network from Files. The backup goes to `Drive Importer Backups` on the external drive, so you can restore it after a reinstall. It holds folder paths only, not the files in them.
+
+- You can also save the sharing password. It is encrypted with a passphrase you choose (scrypt and AES-256-GCM). Without the passphrase it cannot be recovered.
+- Restoring adds the folders you tick and never stops sharing anything. Folders that no longer exist are skipped.
+- Not included: shares that belong to other Umbrel users, folders shared with other Umbrel users, and connections from Umbrel to other network devices.
 
 ## How it works
 

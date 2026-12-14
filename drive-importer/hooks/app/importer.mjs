@@ -10,6 +10,8 @@
 // Moving uses umbrelOS's own mover, which copies the data, switches the app over,
 // restarts it, and only then removes the old copy. Nothing here uninstalls an app.
 
+import {BACKUP_FOLDER} from './sharing.mjs'
+
 const MAX_DEPTH = 3
 const MAX_FOLDERS = 400
 // Kept free on the internal drive, so a move cannot fill it and stop umbrelOS.
@@ -17,7 +19,7 @@ const INTERNAL_RESERVE = 5 * 1024 ** 3
 const UNREACHABLE_LIMIT_MS = 10 * 60 * 1000
 // lost+found belongs to the filesystem. The second holds copies made by the
 // "Umbrel App Importer" Chrome extension, which must not be offered as apps.
-const IGNORED_FOLDERS = new Set(['lost+found', 'Umbrel App Importer'])
+const IGNORED_FOLDERS = new Set(['lost+found', 'Umbrel App Importer', BACKUP_FOLDER])
 
 // Matches "path" in both JSON and YAML, with or without quotes.
 const linksTo = (settings, path) =>

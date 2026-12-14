@@ -181,3 +181,70 @@ test('waits for umbrelOS when the connection drops during a move', async () => {
 	assert.equal(item.status, 'done', item.error)
 	assert.equal(state.installed.nextcloud, null)
 })
+
+const SHARED = {folders: ['/External/Testing/media', '/Home/Photos', '/Apps/x/y'], shares: ['/Home/Photos', '/External/Testing/media']}
+const DRIVE = '/External/Testing'
+// Moves the drive's backup to a fresh install, as a reinstall would.
+const reinstall = (state, options = {}) => start({folders: [...SHARED.folders, `${DRIVE}/Drive Importer Backups`], files: Object.fromEntries(Object.entries(state.files).filter(([path]) => path.startsWith(DRIVE))), ...options})
+
+test('backs up shared folders and restores them after a reinstall', async () => {
+	const before = await start(SHARED)
+	await before.signIn()
+	const {path} = await before.request('POST', '/api/sharing/backup', {drive: DRIVE})
+	assert.ok(!before.state.files[path].includes('old-share-password'))
+	assert.deepEqual(JSON.parse(before.state.files[path]).folders, SHARED.shares)
+
+	const fresh = await reinstall(before.state, {sharePassword: 'new'})
+	await fresh.signIn()
+	const {backups} = await fresh.request('GET', '/api/sharing')
+	assert.equal(backups.length, 1)
+	assert.ok(Math.abs(Date.now() - Date.parse(backups[0].createdAt)) < 60_000)
+	const preview = await fresh.request('POST', '/api/sharing/preview', {path})
+	assert.deepEqual([preview.hasPassword, preview.folders.map(({status}) => status)], [false, ['ready', 'ready']])
+	const {results} = await fresh.request('POST', '/api/sharing/restore', {path, folders: SHARED.shares})
+	assert.ok(results.every(({ok}) => ok))
+	assert.deepEqual(fresh.state.shares, SHARED.shares)
+	assert.equal(fresh.state.sharePassword, 'new')
+	assert.deepEqual((await fresh.request('GET', '/api/scan')).apps, [])
+})
+
+test('encrypts the sharing password, and a wrong passphrase changes nothing', async () => {
+	const before = await start(SHARED)
+	await before.signIn()
+	assert.match((await before.request('POST', '/api/sharing/backup', {drive: DRIVE, passphrase: 'short'})).error, /at least 8/)
+	const {path} = await before.request('POST', '/api/sharing/backup', {drive: DRIVE, passphrase: 'correct horse'})
+	assert.ok(!before.state.files[path].includes('old-share-password') && !before.state.files[path].includes('correct horse'))
+
+	const fresh = await reinstall(before.state, {sharePassword: 'new'})
+	await fresh.signIn()
+	const restore = (passphrase) => fresh.request('POST', '/api/sharing/restore', {path, folders: ['/Home/Photos'], passphrase})
+	assert.match((await restore('wrong horse')).error, /does not match/)
+	assert.deepEqual([fresh.state.shares, fresh.state.sharePassword], [[], 'new'])
+	assert.equal((await restore('correct horse')).passwordRestored, true)
+	assert.deepEqual([fresh.state.shares, fresh.state.sharePassword], [['/Home/Photos'], 'old-share-password'])
+})
+
+test('restoring keeps current shares and reports folders it cannot share', async () => {
+	const path = `${DRIVE}/Drive Importer Backups/file-sharing-2026-01-02T03-04-05Z.json`
+	const saved = {format: 'drive-importer-file-sharing', version: 1, folders: ['/Home/Photos', '/Home/Gone', '/Apps/x/y']}
+	const {state, signIn, request} = await start({...SHARED, files: {[path]: JSON.stringify(saved)}, shares: ['/Home/Photos', '/Home/Other']})
+	await signIn()
+	const {folders} = await request('POST', '/api/sharing/preview', {path})
+	assert.deepEqual(folders.map(({status}) => status), ['shared', 'missing', 'ready'])
+	const {results} = await request('POST', '/api/sharing/restore', {path, folders: ['/Home/Photos', '/Apps/x/y']})
+	assert.deepEqual(results.map(({ok}) => ok), [true, false])
+	assert.match(results[1].error, /does not allow/)
+	assert.deepEqual(state.shares, ['/Home/Photos', '/Home/Other'])
+	assert.match((await request('POST', '/api/sharing/restore', {path, folders: ['/Home/Secret']})).error, /changed/)
+})
+
+test('opens only real backups', async () => {
+	const path = `${DRIVE}/Drive Importer Backups/file-sharing-2026-01-02T03-04-05Z.json`
+	const {signIn, request} = await start({...SHARED, files: {[path]: '{"folders":"x"}', '/Home/Photos/a.json': '{}'}})
+	await signIn()
+	assert.match((await request('POST', '/api/sharing/preview', {path})).error, /damaged/)
+	assert.match((await request('POST', '/api/sharing/preview', {path: '/Home/Photos/a.json'})).error, /no longer/)
+	const none = await start({folders: ['/External/Testing/media']})
+	await none.signIn()
+	assert.match((await none.request('POST', '/api/sharing/backup', {drive: DRIVE})).error, /nothing to back up/)
+})

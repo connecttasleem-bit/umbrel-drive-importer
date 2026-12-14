@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs'
 import http from 'node:http'
 
 import {createImporter} from './importer.mjs'
+import {createSharing} from './sharing.mjs'
 import {Umbrel} from './umbrel.mjs'
 
 const IDLE_SIGN_OUT_MS = 30 * 60 * 1000
@@ -10,6 +11,7 @@ const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 export function createServer({umbrelUrl, pollMs}) {
 	const umbrel = new Umbrel(umbrelUrl)
 	const importer = createImporter({umbrel, knownApps: JSON.parse(file('known-apps.json')), pollMs})
+	const sharing = createSharing({umbrel})
 	const page = file('index.html')
 	let job = null
 	let lastUsed = Date.now()
@@ -98,6 +100,10 @@ export function createServer({umbrelUrl, pollMs}) {
 			void runMove(app, target.path)
 			return {job}
 		},
+		'GET /api/sharing': async () => sharing.status(),
+		'POST /api/sharing/backup': async (input) => sharing.backup(input),
+		'POST /api/sharing/preview': async (input) => sharing.preview(input),
+		'POST /api/sharing/restore': async (input) => sharing.restore(input),
 		'POST /api/dismiss': async () => {
 			if (!job?.running) job = null
 			return {}
