@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drive Importer</title>
+<style>
+	:root { color-scheme: light dark; --page: #f4f1ea; --card: #fff; --ink: #1f2a44; --soft: #5c6478; --line: #ddd8cc; --accent: #b4510f; --on-accent: #fff; --good: #16774a; --bad: #b3261e; }
+	@media (prefers-color-scheme: dark) { :root { --page: #141a29; --card: #1f2a44; --ink: #f4f1ea; --soft: #aab1c4; --line: #34405e; --accent: #f08a3c; --on-accent: #1a1206; --good: #5fd39b; --bad: #ff9c93; } }
+	* { box-sizing: border-box; }
+	[hidden] { display: none !important; }
+	body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+	main { max-width: 720px; margin: 0 auto; padding: 48px 20px 120px; }
+	h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; letter-spacing: -.02em; text-wrap: balance; }
+	h2 { font-size: 15px; margin: 32px 0 10px; }
+	p { margin: 0 0 16px; color: var(--soft); max-width: 60ch; }
+	button { font: inherit; font-weight: 600; border-radius: 10px; padding: 11px 18px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+	button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+	button:disabled { opacity: .5; cursor: default; }
+	:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+	form { display: grid; gap: 14px; max-width: 360px; margin-top: 24px; }
+	form label { display: grid; gap: 6px; font-weight: 600; font-size: 14px; }
+	form label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+	.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+	input:not([type=checkbox]) { font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); width: 100%; }
+	ul { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+	li + li { border-top: 1px solid var(--line); }
+	.row { display: grid; grid-template-columns: 22px 44px 1fr auto; gap: 14px; align-items: center; padding: 14px 16px; }
+	label.row { cursor: pointer; }
+	.row img { width: 44px; height: 44px; border-radius: 10px; }
+	.row input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+	.row strong { display: block; }
+	.row small { display: block; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+	.row a { color: var(--accent); font-weight: 600; }
+	.good { color: var(--good) !important; } .bad { color: var(--bad) !important; }
+	.actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0; }
+	.note { border-left: 3px solid var(--accent); padding: 2px 0 2px 14px; margin: 24px 0; }
+	progress { width: 100%; height: 6px; accent-color: var(--accent); }
+	@media (max-width: 480px) { .row { grid-template-columns: 22px 1fr auto; } .row img { display: none; } }
+</style>
+</head>
+<body>
+<main>
+	<h1>Drive Importer</h1>
+	<p id="intro">Connect apps whose data is already on your external drive. Nothing is copied, and the data stays where it is.</p>
+	<p id="error" class="bad" role="alert" hidden></p>
+	<section id="view" aria-live="polite"></section>
+</main>
+<script>
+const view = document.querySelector('#view')
+const errorBox = document.querySelector('#error')
+
+const el = (tag, props = {}, ...children) => {
+	const node = Object.assign(document.createElement(tag), props)
+	node.append(...children.filter((child) => child !== null && child !== undefined))
+	return node
+}
+const button = (text, onclick, main) => el('button', {textContent: text, type: 'button', className: main ? 'main' : '', onclick})
+const fail = (message) => { errorBox.textContent = message || ''; errorBox.hidden = !message }
+
+async function api(method, path, body) {
+	const response = await fetch(path, {
+		method,
+		headers: method === 'POST' ? {'Content-Type': 'application/json', 'X-Drive-Importer': '1'} : {},
+		body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+	})
+	const data = await response.json()
+	if (!response.ok) throw Object.assign(new Error(data.error), {signedIn: data.signedIn})
+	return data
+}
+
+const icon = (app) => el('img', {src: app.icon, alt: '', onerror() { this.style.visibility = 'hidden' }})
+const openLink = (app) => el('a', {href: `${location.protocol}//${location.hostname}:${app.port}${app.urlPath || ''}`, target: '_blank', rel: 'noopener', textContent: 'Open', ariaLabel: `Open ${app.name}`})
+
+function showSignIn(message) {
+	fail(message)
+	const password = el('input', {type: 'password', required: true, autocomplete: 'current-password'})
+	const code = el('input', {inputMode: 'numeric', autocomplete: 'one-time-code'})
+	const show = el('input', {type: 'checkbox', onchange() { password.type = show.checked ? 'text' : 'password' }})
+	const submit = el('button', {className: 'main', textContent: 'Sign in and scan'})
+	const form = el('form', {},
+		el('label', {}, 'Umbrel password', password),
+		el('label', {className: 'check'}, show, 'Show password'),
+		el('label', {}, 'Two-factor code, if you use one', code),
+		submit)
+	form.onsubmit = async (event) => {
+		event.preventDefault()
+		submit.disabled = true
+		fail()
+		try {
+			await api('POST', '/api/sign-in', {password: password.value, code: code.value.trim()})
+			password.value = ''
+			await scan()
+		} catch (error) {
+			fail(error.message)
+			submit.disabled = false
+			password.select()
+		}
+	}
+	view.replaceChildren(
+		el('p', {textContent: 'Connecting apps needs your Umbrel login. The password is used once to sign in and is never saved.'}),
+		form)
+	password.focus()
+}
+
+function explain(app) {
+	if (app.status === 'connected') return el('small', {className: 'good', textContent: app.running ? 'Connected and running' : 'Connected, not running'})
+	if (app.status === 'installed-elsewhere') return el('small', {className: 'bad', textContent: 'Already installed on this Umbrel with different data, so it cannot be connected here'})
+	if (app.status === 'unsupported-app') return el('small', {className: 'bad', textContent: 'umbrelOS cannot run this app from an external drive'})
+	if (app.status === 'unsupported-drive') return el('small', {className: 'bad', textContent: 'umbrelOS can only run apps from ext4 drives'})
+	if (app.status === 'empty') return el('small', {className: 'bad', textContent: 'This folder is empty'})
+	if (app.missing.length) return el('small', {className: 'bad', textContent: `Needs ${app.missing.join(', ')}`})
+	if (app.onDrive.length) return el('small', {textContent: `Connect together with ${app.onDrive.join(', ')}`})
+	if (app.duplicate) return el('small', {textContent: 'Found more than once. Choose one folder.'})
+	if (!app.verified) return el('small', {textContent: `Check that this is app data. Contains: ${app.contents.join(', ')}`})
+	return el('small', {className: 'good', textContent: 'App data found'})
+}
+
+async function scan() {
+	fail()
+	view.replaceChildren(el('p', {textContent: 'Scanning your external drives'}))
+	let result
+	try {
+		result = await api('GET', '/api/scan')
+	} catch (error) {
+		if (error.signedIn === false) return showSignIn('Your session ended. Sign in again.')
+		view.replaceChildren(button('Scan again', scan, true))
+		return fail(error.message)
+	}
+	const {drives, apps, truncated} = result
+	const signOut = button('Sign out', async () => { try { await api('POST', '/api/sign-out'); showSignIn() } catch (error) { fail(error.message) } })
+	if (drives.length === 0 || apps.length === 0) {
+		view.replaceChildren(
+			el('p', {textContent: drives.length === 0 ? 'No external drive is connected to your Umbrel.' : `No apps were found on ${drives.map(({name}) => name).join(', ')}.`}),
+			el('div', {className: 'actions'}, button('Scan again', scan, true), signOut))
+		return
+	}
+
+	const boxes = new Map()
+	const connectButton = button('', connect, true)
+	const update = () => {
+		const count = [...boxes.values()].filter((box) => box.checked).length
+		connectButton.textContent = count === 1 ? 'Connect 1 app' : `Connect ${count} apps`
+		connectButton.disabled = count === 0
+	}
+	const groups = drives.map((drive) => {
+		const rows = apps.filter((app) => app.drive === drive.name).map((app) => {
+			const selectable = app.status === 'ready'
+			const box = selectable ? el('input', {type: 'checkbox', checked: app.verified && !app.duplicate && !app.missing.length, ariaLabel: `Connect ${app.name}`}) : el('span')
+			if (selectable) {
+				boxes.set(app.path, box)
+				box.onchange = () => {
+					for (const other of apps) if (box.checked && other.id === app.id && other.path !== app.path && boxes.has(other.path)) boxes.get(other.path).checked = false
+					update()
+				}
+			}
+			const text = el('span', {}, el('strong', {textContent: app.name}), el('small', {textContent: app.path}), explain(app))
+			return el('li', {}, el(selectable ? 'label' : 'div', {className: 'row'}, box, icon(app), text, app.status === 'connected' && app.port ? openLink(app) : el('span')))
+		})
+		return rows.length ? [el('h2', {textContent: `On ${drive.name}`}), el('ul', {}, ...rows)] : []
+	}).flat()
+
+	async function connect() {
+		connectButton.disabled = true
+		fail()
+		try {
+			const paths = [...boxes].filter(([, box]) => box.checked).map(([path]) => path)
+			await api('POST', '/api/connect', {paths})
+			watch()
+		} catch (error) {
+			fail(error.message)
+			update()
+		}
+	}
+	update()
+	view.replaceChildren(...groups,
+		...(truncated ? [el('p', {textContent: 'This drive has many folders, so only part of it was scanned.'})] : []),
+		el('div', {className: 'actions'}, ...(boxes.size ? [connectButton] : []), button('Scan again', scan, !boxes.size), signOut),
+		warning())
+}
+
+const warning = () => el('p', {className: 'note', textContent: 'Do not uninstall a connected app to disconnect it. umbrelOS deletes the app\u2019s data on the drive when you uninstall.'})
+
+async function watch() {
+	let state
+	try {
+		state = await api('GET', '/api/status')
+	} catch {
+		fail('Lost connection. Trying again.')
+		return setTimeout(watch, 3000)
+	}
+	fail()
+	if (!state.job) return state.signedIn ? scan() : showSignIn()
+	const labels = {waiting: 'Waiting', connecting: 'Connecting', connected: 'Connected', failed: 'Not connected'}
+	const rows = state.job.items.map((item) => el('li', {}, el('div', {className: 'row'}, el('span'), icon(item),
+		el('span', {},
+			el('strong', {textContent: item.name}),
+			el('small', {className: item.status === 'connected' ? 'good' : item.status === 'failed' ? 'bad' : '', textContent: item.error || (item.status === 'connecting' && item.progress ? `Downloading and starting the app (${item.progress}%)` : labels[item.status])}),
+			item.status === 'connecting' ? el('progress', {max: 100, value: item.progress, ariaLabel: `${item.name} progress`}) : null),
+		item.status === 'connected' && item.port ? openLink(item) : el('span'))))
+	const connected = state.job.items.filter(({status}) => status === 'connected').length
+	view.replaceChildren(
+		el('h2', {textContent: state.job.running ? 'Connecting your apps' : `${connected} of ${state.job.items.length} connected`}),
+		el('ul', {}, ...rows),
+		...(state.job.running
+			? [el('p', {style: 'margin-top:16px', textContent: 'You can close this page. Connecting continues on your Umbrel.'})]
+			: [
+				connected ? el('p', {className: 'note', textContent: 'Use the passwords you had before in these apps. Default passwords shown by Umbrel belong to new installs. Restart your Umbrel once when convenient, so Files also protects the connected folders.'}) : null,
+				warning(),
+				el('div', {className: 'actions'}, button('Done', async () => { await api('POST', '/api/dismiss'); scan() }, true)),
+			].filter(Boolean)))
+	if (state.job.running) setTimeout(watch, 1500)
+}
+
+api('GET', '/api/status').then((state) => (state.job ? watch() : state.signedIn ? scan() : showSignIn()), (error) => fail(error.message))
+</script>
+</body>
+</html>

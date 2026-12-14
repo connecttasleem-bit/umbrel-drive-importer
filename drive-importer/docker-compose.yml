@@ -1,0 +1,22 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: drive-importer_web_1
+      APP_PORT: 3000
+
+  web:
+    image: node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
+    user: "1000:1000"
+    init: true
+    restart: on-failure
+    read_only: true
+    command: ["node", "/app/server.mjs"]
+    # umbrelOS app updates only copy certain paths. "hooks" is one of them.
+    volumes:
+      - ${APP_DATA_DIR}/hooks/app:/app:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      UMBREL_URL: "http://host.docker.internal"
