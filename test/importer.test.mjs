@@ -18,8 +18,8 @@ async function start(options) {
 }
 
 // Starts Drive Importer. Call it again with the same folder to act as a restart.
-async function open(umbrelUrl, dataFolder) {
-	const app = createServer({umbrelUrl, pollMs: 20, settleMs: 100, blockedMs: 50, watch: {gatherMs: 10, reconnectMs: 20}, dataFolder})
+async function open(umbrelUrl, dataFolder, options) {
+	const app = createServer({umbrelUrl, pollMs: 20, settleMs: 100, blockedMs: 50, watch: {gatherMs: 10, reconnectMs: 20}, dataFolder, ...options})
 	const base = await listen(app)
 	servers.push(app)
 	const request = async (method, path, body, headers = {'X-Drive-Importer': '1'}) => {
@@ -451,4 +451,25 @@ test('stops watching when umbrelOS ends the session', async () => {
 	first.state.requests.length = 0
 	await wait(200)
 	assert.deepEqual(first.state.requests, [])
+})
+
+test('gives memory back during steady use, and not while idle', async () => {
+	let runs = 0
+	const original = globalThis.gc
+	globalThis.gc = () => runs++
+	try {
+		const {server} = fakeUmbrel(ON_INTERNAL)
+		servers.push(server)
+		const {signIn, request} = await open(await listen(server), undefined, {tidyMs: 60})
+		await signIn()
+		for (let i = 0; i < 15; i++) { await request('GET', '/api/default-drive'); await wait(20) }
+		assert.ok(runs >= 2, `ran ${runs} times`)
+		await wait(100)
+		const before = runs
+		await request('GET', '/api/status')
+		await wait(200)
+		assert.equal(runs, before)
+	} finally {
+		globalThis.gc = original
+	}
 })

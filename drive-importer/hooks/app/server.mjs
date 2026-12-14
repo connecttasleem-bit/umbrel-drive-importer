@@ -9,13 +9,13 @@ import {Umbrel} from './umbrel.mjs'
 import {createWatcher} from './watcher.mjs'
 
 const IDLE_SIGN_OUT_MS = 30 * 60 * 1000
-// After this much quiet, memory used for a scan or a move is given back.
-const TIDY_MS = 10 * 1000
+// How soon after use memory is given back, and so also the most often it is done.
+const TIDY_MS = 20 * 1000
 // An open page asks for these by itself, so they do not count as use.
 const QUIET = new Set(['/api/status', '/api/default-drive/activity'])
 const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 
-export function createServer({umbrelUrl, pollMs, dataFolder, settleMs, blockedMs, watch}) {
+export function createServer({umbrelUrl, pollMs, dataFolder, settleMs, blockedMs, tidyMs = TIDY_MS, watch}) {
 	const umbrel = new Umbrel(umbrelUrl)
 	const importer = createImporter({umbrel, readKnownApps: () => JSON.parse(file('known-apps.json')), pollMs})
 	const storage = createStorage(dataFolder)
@@ -48,9 +48,12 @@ export function createServer({umbrelUrl, pollMs, dataFolder, settleMs, blockedMs
 
 	let tidyTimer = null
 	const tidySoon = () => {
-		if (!globalThis.gc) return
-		clearTimeout(tidyTimer)
-		tidyTimer = setTimeout(() => globalThis.gc(), TIDY_MS)
+		// Never postpone a planned run, or steady use would put it off for ever.
+		if (!globalThis.gc || tidyTimer) return
+		tidyTimer = setTimeout(() => {
+			tidyTimer = null
+			globalThis.gc()
+		}, tidyMs)
 		tidyTimer.unref()
 	}
 
