@@ -4,11 +4,17 @@
 // /Apps/<id>/settings.yml and keeps that file when it installs the app. Writing
 // the link first means the app starts on the drive's data from its first launch.
 //
-// This file only creates that link and installs the app. It never copies, moves,
-// changes or deletes anything on the drive, and it never uninstalls an app.
+// Connecting only creates that link and installs the app. It never copies, moves,
+// changes or deletes anything on the drive.
+//
+// Moving uses umbrelOS's own mover, which copies the data, switches the app over,
+// restarts it, and only then removes the old copy. Nothing here uninstalls an app.
 
 const MAX_DEPTH = 3
 const MAX_FOLDERS = 400
+// Kept free on the internal drive, so a move cannot fill it and stop umbrelOS.
+const INTERNAL_RESERVE = 5 * 1024 ** 3
+const UNREACHABLE_LIMIT_MS = 10 * 60 * 1000
 // lost+found belongs to the filesystem. The second holds copies made by the
 // "Umbrel App Importer" Chrome extension, which must not be offered as apps.
 const IGNORED_FOLDERS = new Set(['lost+found', 'Umbrel App Importer'])
@@ -19,7 +25,11 @@ const linksTo = (settings, path) =>
 		(match) => (match[1] ?? match[2] ?? match[3]).trim() === path,
 	)
 
-export function createImporter({umbrel, knownApps}) {
+const gigabytes = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GB`
+
+export function createImporter({umbrel, knownApps, pollMs = 1500}) {
+	const sleep = () => new Promise((resolve) => setTimeout(resolve, pollMs))
+
 	const list = async (path) => {
 		const {files} = await umbrel.query('files.list', {path, limit: 10000})
 		return files
@@ -109,7 +119,106 @@ export function createImporter({umbrel, knownApps}) {
 			app.onDrive = app.missing.filter((id) => connectable.has(id))
 			app.missing = app.missing.filter((id) => !connectable.has(id))
 		}
-		return {drives: drives.map(({name, path, supported}) => ({name, path, supported})), apps, provided: Object.fromEntries(provided), truncated}
+		return {
+			drives: drives.map(({name, path, supported}) => ({name, path, supported})),
+			apps,
+			movable: installed.filter(({storage}) => storage?.dataRoot?.canMoveExternally || storage?.dataRoot?.location).map((app) => describeMove(app, drives)),
+			provided: Object.fromEntries(provided),
+			truncated,
+		}
+	}
+
+	const describeMove = (app, drives) => {
+		const {location, status, canMoveExternally} = app.storage.dataRoot
+		const targets = drives
+			.filter(({path, supported}) => supported && canMoveExternally && !location?.startsWith(`${path}/`))
+			.map(({path, name}) => ({path, name}))
+		if (location) targets.unshift({path: null, name: 'internal drive'})
+		return {
+			id: app.id,
+			name: app.name,
+			icon: app.icon,
+			location: location ?? null,
+			drive: location ? location.split('/')[2] : 'internal drive',
+			available: !location || status === 'available',
+			settled: ['ready', 'running', 'stopped'].includes(app.state),
+			targets,
+		}
+	}
+
+	const sizes = async () => {
+		const {apps} = await umbrel.query('system.diskUsage')
+		return Object.fromEntries(apps.map(({id, used}) => [id, used]))
+	}
+
+	const hasFiles = async (path) => {
+		for (const file of await list(path)) if (file.type !== 'directory' || (await hasFiles(file.path))) return true
+		return false
+	}
+
+	// An app linked to a drive does not use its internal data folder, but umbrelOS
+	// creates one on install and then refuses to move the app back over it.
+	const clearUnusedInternalData = async (id, {onlyIfEmpty}) => {
+		if (!(await list(`/Apps/${id}`)).some(({name}) => name === 'data')) return
+		if (onlyIfEmpty && (await hasFiles(`/Apps/${id}/data`))) return
+		// Check right before acting: without a link, that folder is the live data.
+		const app = (await umbrel.query('apps.list')).find((candidate) => candidate.id === id)
+		if (!app?.storage?.dataRoot?.location?.startsWith('/External/')) throw new Error('The app is no longer on an external drive')
+		await umbrel.mutate('files.trash', {path: `/Apps/${id}/data`})
+	}
+
+	const move = async ({id, name}, target, onProgress) => {
+		const find = async () => (await umbrel.query('apps.list')).find((app) => app.id === id)
+		const operation = async () => (await umbrel.query('files.operationProgress')).find(({type, appId}) => type === 'move' && appId === id)
+		const expected = target === null ? null : `${target}/${id}`
+		const isDone = (app) => Boolean(app) && (app.storage?.dataRoot?.location ?? null) === expected
+
+		const app = await find()
+		if (!app) throw new Error(`${name} is not installed`)
+		const used = (await sizes())[id] ?? 0
+		if (target === null) {
+			const {available} = await umbrel.query('system.systemDiskUsage')
+			if (used + INTERNAL_RESERVE > available) {
+				throw new Error(`The internal drive has ${gigabytes(available)} free. ${name} uses ${gigabytes(used)}, and ${gigabytes(INTERNAL_RESERVE)} must stay free.`)
+			}
+			await clearUnusedInternalData(id, {onlyIfEmpty: false})
+		} else if ((await list(target)).some((file) => file.name === id)) {
+			throw new Error(`${target} already has a folder named ${id}. Rename it in Files, then try again.`)
+		}
+
+		let polling = true
+		const poll = (async () => {
+			while (polling) {
+				await sleep()
+				const current = await operation().catch(() => null)
+				if (polling && current) onProgress(Math.round(current.percent))
+			}
+		})()
+		try {
+			await umbrel.mutate('apps.moveDataRoot', {appId: id, destinationParentPath: target})
+		} catch (error) {
+			if (!error.unreachable) throw error
+			// umbrelOS carries on without us, so wait for it instead of reporting failure.
+			let lastContact = Date.now()
+			for (;;) {
+				await sleep()
+				try {
+					if (!(await operation())) break
+					lastContact = Date.now()
+				} catch (reason) {
+					if (!reason.unreachable || Date.now() - lastContact > UNREACHABLE_LIMIT_MS) {
+						throw new Error('Lost contact with Umbrel during the move. Check where the app is before trying again.')
+					}
+				}
+			}
+		} finally {
+			polling = false
+			await poll
+		}
+
+		const moved = await find()
+		if (!isDone(moved)) throw new Error(`Umbrel did not finish moving ${name}. Its data is still where it was.`)
+		return moved
 	}
 
 	// Put providers before the apps that depend on them.
@@ -154,7 +263,7 @@ export function createImporter({umbrel, knownApps}) {
 		let polling = true
 		const poll = (async () => {
 			while (polling) {
-				await new Promise((resolve) => setTimeout(resolve, 1500))
+				await sleep()
 				const current = await umbrel.query('apps.state', {appId: app.id}).catch(() => null)
 				if (polling && current?.state === 'installing') onProgress(Math.round(current.progress))
 			}
@@ -172,8 +281,11 @@ export function createImporter({umbrel, knownApps}) {
 			throw new Error(`${app.name} was installed, but umbrelOS did not link it to the drive. Your drive was not changed.`)
 		}
 		if (dataRoot.status !== 'available') throw new Error(`${app.name} is linked, but its folder on the drive is not available`)
+		// Lets umbrelOS's built-in mover work later too. The app is already
+		// connected, so a problem here must not be reported as a failure.
+		await clearUnusedInternalData(app.id, {onlyIfEmpty: true}).catch(() => {})
 		return current
 	}
 
-	return {scan, connect, inInstallOrder}
+	return {scan, connect, inInstallOrder, sizes, move}
 }

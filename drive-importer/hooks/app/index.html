@@ -34,15 +34,18 @@
 	.row a { color: var(--accent); font-weight: 600; }
 	.good { color: var(--good) !important; } .bad { color: var(--bad) !important; }
 	.actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0; }
+	.actions.move { margin: 0; padding: 0 16px 16px 96px; }
+	.actions.move p { margin: 0; flex-basis: 100%; font-size: 14px; }
+	.actions.move button { padding: 8px 14px; font-size: 14px; }
 	.note { border-left: 3px solid var(--accent); padding: 2px 0 2px 14px; margin: 24px 0; }
 	progress { width: 100%; height: 6px; accent-color: var(--accent); }
-	@media (max-width: 480px) { .row { grid-template-columns: 22px 1fr auto; } .row img { display: none; } }
+	@media (max-width: 480px) { .actions.move { padding-left: 16px; } .row { grid-template-columns: 22px 1fr auto; } .row img { display: none; } }
 </style>
 </head>
 <body>
 <main>
 	<h1>Drive Importer</h1>
-	<p id="intro">Connect apps whose data is already on your external drive. Nothing is copied, and the data stays where it is.</p>
+	<p id="intro">Connect apps that are already on your external drive, or move an app between drives.</p>
 	<p id="error" class="bad" role="alert" hidden></p>
 	<section id="view" aria-live="polite"></section>
 </main>
@@ -127,11 +130,12 @@ async function scan() {
 		view.replaceChildren(button('Scan again', scan, true))
 		return fail(error.message)
 	}
-	const {drives, apps, truncated} = result
+	const {drives, apps, movable, truncated} = result
 	const signOut = button('Sign out', async () => { try { await api('POST', '/api/sign-out'); showSignIn() } catch (error) { fail(error.message) } })
 	if (drives.length === 0 || apps.length === 0) {
 		view.replaceChildren(
 			el('p', {textContent: drives.length === 0 ? 'No external drive is connected to your Umbrel.' : `No apps were found on ${drives.map(({name}) => name).join(', ')}.`}),
+			...moveSection(movable),
 			el('div', {className: 'actions'}, button('Scan again', scan, true), signOut))
 		return
 	}
@@ -157,7 +161,7 @@ async function scan() {
 			const text = el('span', {}, el('strong', {textContent: app.name}), el('small', {textContent: app.path}), explain(app))
 			return el('li', {}, el(selectable ? 'label' : 'div', {className: 'row'}, box, icon(app), text, app.status === 'connected' && app.port ? openLink(app) : el('span')))
 		})
-		return rows.length ? [el('h2', {textContent: `On ${drive.name}`}), el('ul', {}, ...rows)] : []
+		return rows.length ? [el('h2', {textContent: `Found on ${drive.name}`}), el('ul', {}, ...rows)] : []
 	}).flat()
 
 	async function connect() {
@@ -175,8 +179,50 @@ async function scan() {
 	update()
 	view.replaceChildren(...groups,
 		...(truncated ? [el('p', {textContent: 'This drive has many folders, so only part of it was scanned.'})] : []),
-		el('div', {className: 'actions'}, ...(boxes.size ? [connectButton] : []), button('Scan again', scan, !boxes.size), signOut),
+		...(boxes.size ? [el('div', {className: 'actions'}, connectButton)] : []),
+		...moveSection(movable),
+		el('div', {className: 'actions'}, button('Scan again', scan), signOut),
 		warning())
+}
+
+const size = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`)
+
+function moveSection(movable) {
+	if (movable.length === 0) return []
+	const details = new Map()
+	const rows = movable.map((app) => {
+		const detail = el('small', {textContent: app.available ? `On ${app.location ? app.drive : 'the internal drive'}` : `Its folder on ${app.drive} is not available`})
+		details.set(app.id, detail)
+		const actions = el('div', {className: 'actions move'})
+		const choose = () => actions.replaceChildren(...app.targets.map((target) => {
+			const move = button(`Move to ${target.name}`, () => confirm(target))
+			move.disabled = !app.available || !app.settled
+			return move
+		}))
+		const confirm = (target) => {
+			const start = button(`Move ${app.name}`, async () => {
+				start.disabled = true
+				fail()
+				try {
+					await api('POST', '/api/move', {id: app.id, to: target.path})
+					watch()
+				} catch (error) {
+					fail(error.message)
+					choose()
+				}
+			}, true)
+			actions.replaceChildren(
+				el('p', {textContent: `${app.name} stops while its data moves to ${target.path ? target.name : 'the internal drive'}, then starts again. Keep Umbrel on and the external drive plugged in until it finishes.`}),
+				start, button('Cancel', choose))
+			start.focus()
+		}
+		choose()
+		return el('li', {}, el('div', {className: 'row'}, el('span'), icon(app), el('span', {}, el('strong', {textContent: app.name}), detail), el('span')), actions)
+	})
+	api('GET', '/api/sizes').then((sizes) => {
+		for (const [id, detail] of details) if (sizes[id]) detail.textContent += `, ${size(sizes[id])}`
+	}, () => {})
+	return [el('h2', {textContent: 'Move apps between drives'}), el('ul', {}, ...rows)]
 }
 
 const warning = () => el('p', {className: 'note', textContent: 'Do not uninstall a connected app to disconnect it. umbrelOS deletes the app\u2019s data on the drive when you uninstall.'})
@@ -191,25 +237,33 @@ async function watch() {
 	}
 	fail()
 	if (!state.job) return state.signedIn ? scan() : showSignIn()
-	const labels = {waiting: 'Waiting', connecting: 'Connecting', connected: 'Connected', failed: 'Not connected'}
-	const rows = state.job.items.map((item) => el('li', {}, el('div', {className: 'row'}, el('span'), icon(item),
+	const {type, to, running, items} = state.job
+	const moving = type === 'move'
+	const labels = moving
+		? {working: 'Moving', done: `Now on ${to === 'internal drive' ? 'the internal drive' : to}`}
+		: {waiting: 'Waiting', working: 'Connecting', done: 'Connected'}
+	const progressText = moving ? 'Moving the data' : 'Downloading and starting the app'
+	const rows = items.map((item) => el('li', {}, el('div', {className: 'row'}, el('span'), icon(item),
 		el('span', {},
 			el('strong', {textContent: item.name}),
-			el('small', {className: item.status === 'connected' ? 'good' : item.status === 'failed' ? 'bad' : '', textContent: item.error || (item.status === 'connecting' && item.progress ? `Downloading and starting the app (${item.progress}%)` : labels[item.status])}),
-			item.status === 'connecting' ? el('progress', {max: 100, value: item.progress, ariaLabel: `${item.name} progress`}) : null),
-		item.status === 'connected' && item.port ? openLink(item) : el('span'))))
-	const connected = state.job.items.filter(({status}) => status === 'connected').length
+			el('small', {className: item.status === 'done' ? 'good' : item.status === 'failed' ? 'bad' : '', textContent: item.error || (item.status === 'working' && item.progress ? `${progressText} (${item.progress}%)` : labels[item.status])}),
+			item.status === 'working' ? el('progress', {max: 100, value: item.progress, ariaLabel: `${item.name} progress`}) : null),
+		item.status === 'done' && item.port ? openLink(item) : el('span'))))
+	const done = items.filter(({status}) => status === 'done').length
+	const heading = moving
+		? running ? `Moving to ${to === 'internal drive' ? 'the internal drive' : to}` : done ? 'Move finished' : 'The app was not moved'
+		: running ? 'Connecting your apps' : `${done} of ${items.length} connected`
 	view.replaceChildren(
-		el('h2', {textContent: state.job.running ? 'Connecting your apps' : `${connected} of ${state.job.items.length} connected`}),
+		el('h2', {textContent: heading}),
 		el('ul', {}, ...rows),
-		...(state.job.running
-			? [el('p', {style: 'margin-top:16px', textContent: 'You can close this page. Connecting continues on your Umbrel.'})]
+		...(running
+			? [el('p', {style: 'margin-top:16px', textContent: `You can close this page. ${moving ? 'Moving' : 'Connecting'} continues on your Umbrel.`})]
 			: [
-				connected ? el('p', {className: 'note', textContent: 'Use the passwords you had before in these apps. Default passwords shown by Umbrel belong to new installs. Restart your Umbrel once when convenient, so Files also protects the connected folders.'}) : null,
-				warning(),
+				done && !moving ? el('p', {className: 'note', textContent: 'Use the passwords you had before in these apps. Default passwords shown by Umbrel belong to new installs. Restart your Umbrel once when convenient, so Files also protects the connected folders.'}) : null,
+				moving ? null : warning(),
 				el('div', {className: 'actions'}, button('Done', async () => { await api('POST', '/api/dismiss'); scan() }, true)),
 			].filter(Boolean)))
-	if (state.job.running) setTimeout(watch, 1500)
+	if (running) setTimeout(watch, 1500)
 }
 
 api('GET', '/api/status').then((state) => (state.job ? watch() : state.signedIn ? scan() : showSignIn()), (error) => fail(error.message))

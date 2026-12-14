@@ -36,7 +36,7 @@ export class Umbrel {
 					resolve({status: response.statusCode, headers: response.headers, json, text})
 				})
 			})
-			request.on('error', () => reject(new Error('Could not reach Umbrel')))
+			request.on('error', () => reject(Object.assign(new Error('Could not reach Umbrel'), {unreachable: true})))
 			request.end(body)
 		})
 	}
@@ -47,7 +47,8 @@ export class Umbrel {
 			this.#token = this.#cookie = null
 			throw Object.assign(new Error(json?.error?.message || 'Sign in again'), {signedOut: wasSignedIn})
 		}
-		if (json?.error) throw new Error(json.error.message || `Umbrel rejected ${path}`)
+		// Umbrel puts a code in front of some messages. Show only the sentence.
+		if (json?.error) throw new Error(json.error.message?.replace(/^\[[\w-]+\]\s+/, '') || `Umbrel rejected ${path}`)
 		if (!json?.result) throw new Error(`Unexpected reply from Umbrel (${status})`)
 		return json.result.data
 	}

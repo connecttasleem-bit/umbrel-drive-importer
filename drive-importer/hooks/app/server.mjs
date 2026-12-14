@@ -7,9 +7,9 @@ import {Umbrel} from './umbrel.mjs'
 const IDLE_SIGN_OUT_MS = 30 * 60 * 1000
 const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 
-export function createServer({umbrelUrl}) {
+export function createServer({umbrelUrl, pollMs}) {
 	const umbrel = new Umbrel(umbrelUrl)
-	const importer = createImporter({umbrel, knownApps: JSON.parse(file('known-apps.json'))})
+	const importer = createImporter({umbrel, knownApps: JSON.parse(file('known-apps.json')), pollMs})
 	const page = file('index.html')
 	let job = null
 	let lastUsed = Date.now()
@@ -17,17 +17,33 @@ export function createServer({umbrelUrl}) {
 	const runJob = async (apps, provided) => {
 		for (const app of apps) {
 			const item = job.items.find(({id}) => id === app.id)
-			item.status = 'connecting'
+			item.status = 'working'
 			try {
 				const installed = await importer.connect(app, provided, (progress) => (item.progress = progress))
 				for (const id of [app.id, ...(installed.implements ?? [])]) provided[id] = app.id
-				Object.assign(item, {status: 'connected', port: installed.port, urlPath: installed.path ?? ''})
+				Object.assign(item, {status: 'done', port: installed.port, urlPath: installed.path ?? ''})
 			} catch (error) {
 				Object.assign(item, {status: 'failed', error: error.message})
 			}
 		}
 		job.running = false
 		lastUsed = Date.now()
+	}
+
+	const runMove = async (app, target) => {
+		const [item] = job.items
+		try {
+			const moved = await importer.move(app, target, (progress) => (item.progress = progress))
+			Object.assign(item, {status: 'done', port: moved.port, urlPath: moved.path ?? ''})
+		} catch (error) {
+			Object.assign(item, {status: 'failed', error: error.message})
+		}
+		job.running = false
+		lastUsed = Date.now()
+	}
+
+	const assertIdle = () => {
+		if (job?.running) throw new Error('Wait until the current job finishes')
 	}
 
 	const routes = {
@@ -41,27 +57,45 @@ export function createServer({umbrelUrl}) {
 			return {}
 		},
 		'POST /api/sign-out': async () => {
-			if (job?.running) throw new Error('Wait until connecting finishes')
+			assertIdle()
 			await umbrel.signOut()
 			job = null
 			return {}
 		},
 		'GET /api/scan': async () => importer.scan(),
 		'POST /api/connect': async ({paths}) => {
-			if (job?.running) throw new Error('Apps are already being connected')
+			assertIdle()
 			if (!Array.isArray(paths) || paths.length === 0) throw new Error('Choose at least one app')
 			// Trust only a fresh scan, never app details sent by the browser.
 			const {apps, provided} = await importer.scan()
 			const chosen = paths.map((path) => apps.find((app) => app.path === path))
 			if (chosen.some((app) => app?.status !== 'ready')) throw new Error('The drive changed. Scan again.')
 			if (new Set(chosen.map(({id}) => id)).size !== chosen.length) throw new Error('Choose only one folder for each app')
-			if (job?.running) throw new Error('Apps are already being connected')
+			assertIdle()
 			const ordered = importer.inInstallOrder(chosen)
 			job = {
+				type: 'connect',
 				running: true,
 				items: ordered.map(({id, name, icon, path}) => ({id, name, icon, path, status: 'waiting', progress: 0})),
 			}
 			void runJob(ordered, {...provided})
+			return {job}
+		},
+		'GET /api/sizes': async () => importer.sizes(),
+		'POST /api/move': async ({id, to}) => {
+			assertIdle()
+			const {movable} = await importer.scan()
+			const app = movable.find((candidate) => candidate.id === id)
+			const target = app?.targets.find(({path}) => path === to)
+			if (!target || !app.settled || !app.available) throw new Error('This app cannot be moved there right now. Scan again.')
+			assertIdle()
+			job = {
+				type: 'move',
+				running: true,
+				to: target.name,
+				items: [{id: app.id, name: app.name, icon: app.icon, status: 'working', progress: 0}],
+			}
+			void runMove(app, target.path)
 			return {job}
 		},
 		'POST /api/dismiss': async () => {

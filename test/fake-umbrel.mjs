@@ -4,7 +4,9 @@ export const UUID = 'uuid-1'
 
 // A stand-in for umbrelOS that follows the rules seen in its 2.0.1 source. It
 // records every change, so tests can prove the drive is never written to.
-export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = {}, failInstall = [], supported = true, ignoreLink = false}) {
+const GB = 1024 ** 3
+
+export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = {}, failInstall = [], supported = true, ignoreLink = false, free = 100 * GB, dropMove = false}) {
 	const state = {folders: new Set(folders), files: {...files}, installed: {...installed}, changes: []}
 	const store = ['nextcloud', 'dumbpad', 'bitcoin', 'electrs', 'not-supported'].map((id) => ({id, name: id, icon: '', version: '1', dependencies: dependencies[id] ?? []}))
 	const children = (path) => {
@@ -17,11 +19,15 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 		}
 		return [...result.values()]
 	}
+	const remove = (root) => {
+		for (const path of [...state.folders]) if (path === root || path.startsWith(`${root}/`)) state.folders.delete(path)
+		for (const path of Object.keys(state.files)) if (path.startsWith(`${root}/`)) delete state.files[path]
+	}
 	const call = {
 		'files.externalDevices': () => [{partitions: [{mountpoints: ['/External/Testing'], filesystemUuid: UUID, supportsAppDataRoot: supported}]}],
 		'files.list': ({path}) => ({files: children(path)}),
 		'appStore.registry': () => [{apps: store}],
-		'apps.list': () => Object.entries(state.installed).map(([id, location]) => ({id, state: 'ready', port: 8000, storage: {dataRoot: {location, status: 'available'}}})),
+		'apps.list': () => Object.entries(state.installed).map(([id, location]) => ({id, name: id, icon: '', state: 'ready', port: 8000, storage: {dataRoot: {location, status: 'available', canMoveExternally: true}}})),
 		'apps.state': ({appId}) => ({state: appId in state.installed ? 'ready' : 'not-installed', progress: 0}),
 		'files.createDirectory': ({path}) => { state.changes.push(path); state.folders.add(path) },
 		'apps.install': ({appId, alternatives}) => {
@@ -29,7 +35,34 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 			state.alternatives = {...state.alternatives, [appId]: alternatives}
 			if (failInstall.includes(appId)) throw new Error('download failed')
 			const settings = state.files[`/Apps/${appId}/settings.yml`]
-			state.installed[appId] = ignoreLink || !settings ? `/Apps/${appId}/data` : JSON.parse(settings).dataRootLocation.path
+			state.installed[appId] = ignoreLink || !settings ? null : JSON.parse(settings).dataRootLocation.path
+			// Templates bring their own empty data folders, even for linked apps.
+			state.folders.add(`/Apps/${appId}/data/db`)
+			return true
+		},
+		'system.diskUsage': () => ({apps: Object.keys(state.installed).map((id) => ({id, used: 3 * GB}))}),
+		'system.systemDiskUsage': () => ({available: free}),
+		'files.operationProgress': () => (state.moving ? [{type: 'move', appId: state.moving, percent: 40}] : []),
+		'files.trash': ({path}) => {
+			const id = path.split('/')[2]
+			if (state.installed[id] === null) state.lostData = true
+			state.changes.push(`trash ${path}`)
+			remove(path)
+		},
+		'apps.moveDataRoot': async ({appId, destinationParentPath}) => {
+			const from = state.installed[appId] ?? `/Apps/${appId}/data`
+			const to = destinationParentPath ? `${destinationParentPath}/${appId}` : `/Apps/${appId}/data`
+			if (children(to).length) throw new Error(`[apps-data-root-destination-exists] This location already contains an item named '${appId}'`)
+			state.changes.push(`move ${from} ${to}`)
+			state.moving = appId
+			await new Promise((resolve) => setTimeout(resolve, 60))
+			state.folders = new Set([...state.folders].map((path) => (path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : path)))
+			for (const path of Object.keys(state.files).filter((path) => path.startsWith(`${from}/`))) {
+				state.files[to + path.slice(from.length)] = state.files[path]
+				delete state.files[path]
+			}
+			state.installed[appId] = destinationParentPath ? to : null
+			state.moving = null
 			return true
 		},
 		'user.logout': () => true,
@@ -55,7 +88,9 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 		}
 		try {
 			const input = request.method === 'GET' ? JSON.parse(url.searchParams.get('input') ?? 'null') : JSON.parse(body)
-			reply(200, {result: {data: call[url.pathname.slice(6)](input) ?? null}})
+			const result = call[url.pathname.slice(6)](input)
+			if (dropMove && url.pathname.endsWith('moveDataRoot')) return request.socket.destroy()
+			reply(200, {result: {data: (await result) ?? null}})
 		} catch (error) {
 			reply(500, {error: {message: error.message}})
 		}

@@ -10,7 +10,7 @@ after(() => servers.forEach((server) => { server.closeAllConnections(); server.c
 
 async function start(options) {
 	const {state, server} = fakeUmbrel(options)
-	const app = createServer({umbrelUrl: await listen(server)})
+	const app = createServer({umbrelUrl: await listen(server), pollMs: 20})
 	const base = await listen(app)
 	servers.push(server, app)
 	const request = async (method, path, body, headers = {'X-Drive-Importer': '1'}) => {
@@ -18,8 +18,8 @@ async function start(options) {
 		return {status: response.status, ...(await response.json())}
 	}
 	const signIn = () => request('POST', '/api/sign-in', {password: 'test-password'})
-	const connect = async (paths) => {
-		const started = await request('POST', '/api/connect', {paths})
+	const runJob = async (path, body) => {
+		const started = await request('POST', path, body)
 		if (started.error) return started
 		for (;;) {
 			const {job} = await request('GET', '/api/status')
@@ -27,7 +27,9 @@ async function start(options) {
 			await new Promise((resolve) => setTimeout(resolve, 50))
 		}
 	}
-	return {state, request, signIn, connect}
+	const connect = (paths) => runJob('/api/connect', {paths})
+	const move = (id, to) => runJob('/api/move', {id, to})
+	return {state, request, signIn, connect, move}
 }
 
 const NEXTCLOUD = ['/External/Testing/nextcloud', '/External/Testing/nextcloud/nextcloud', '/External/Testing/nextcloud/db']
@@ -45,10 +47,10 @@ test('connects an app in place without touching the drive', async () => {
 	const {apps} = await request('GET', '/api/scan')
 	assert.deepEqual(apps.map(({id, status, verified}) => [id, status, verified]), [['nextcloud', 'ready', true]])
 	const [item] = await connect(['/External/Testing/nextcloud'])
-	assert.equal(item.status, 'connected', item.error)
+	assert.equal(item.status, 'done', item.error)
 	assert.equal(state.installed.nextcloud, '/External/Testing/nextcloud')
 	assert.deepEqual(JSON.parse(state.files['/Apps/nextcloud/settings.yml']), {dataRootLocation: {path: '/External/Testing/nextcloud', filesystemUuid: UUID}})
-	assert.deepEqual(state.changes, ['/Apps/nextcloud', '/Apps/nextcloud/settings.yml', 'install nextcloud'])
+	assert.deepEqual(state.changes, ['/Apps/nextcloud', '/Apps/nextcloud/settings.yml', 'install nextcloud', 'trash /Apps/nextcloud/data'])
 	assert.equal((await request('GET', '/api/scan')).apps[0].status, 'connected')
 })
 
@@ -72,7 +74,7 @@ test('flags unsupported apps and folders that do not look like app data', async 
 })
 
 test('refuses installed apps, unsupported drives and unknown paths', async () => {
-	const other = await start({folders: NEXTCLOUD, installed: {nextcloud: '/Apps/nextcloud/data'}})
+	const other = await start({folders: NEXTCLOUD, installed: {nextcloud: null}})
 	await other.signIn()
 	assert.equal((await other.request('GET', '/api/scan')).apps[0].status, 'installed-elsewhere')
 	assert.match((await other.connect(['/External/Testing/nextcloud'])).error, /Scan again/)
@@ -98,7 +100,7 @@ test('never overwrites other settings, and resumes its own link', async () => {
 	failing.push('nextcloud')
 	assert.equal((await retry.connect(['/External/Testing/nextcloud']))[0].error, 'download failed')
 	failing.length = 0
-	assert.equal((await retry.connect(['/External/Testing/nextcloud']))[0].status, 'connected')
+	assert.equal((await retry.connect(['/External/Testing/nextcloud']))[0].status, 'done')
 })
 
 test('installs dependencies first and reports missing ones', async () => {
@@ -138,4 +140,44 @@ test('passes passwords to Umbrel exactly as typed', async () => {
 		assert.match((await request('POST', '/api/sign-in', {password, code: ''})).error, /does not accept/)
 		assert.deepEqual(state.login, {password})
 	}
+})
+
+const ON_DRIVE = {folders: [...NEXTCLOUD, '/Apps/nextcloud/data/db'], files: {'/External/Testing/nextcloud/db/rows': 'mine'}, installed: {nextcloud: '/External/Testing/nextcloud'}}
+
+test('moves an app to the internal drive over unused empty folders, and back', async () => {
+	const {state, signIn, request, move} = await start(ON_DRIVE)
+	await signIn()
+	assert.deepEqual((await request('GET', '/api/scan')).movable[0].targets, [{path: null, name: 'internal drive'}])
+	const [item] = await move('nextcloud', null)
+	assert.equal(item.status, 'done', item.error)
+	assert.equal(state.installed.nextcloud, null)
+	assert.deepEqual(state.files, {'/Apps/nextcloud/data/db/rows': 'mine'})
+	assert.deepEqual((await request('GET', '/api/scan')).movable[0].targets, [{path: '/External/Testing', name: 'Testing'}])
+	assert.equal((await move('nextcloud', '/External/Testing'))[0].status, 'done')
+	assert.deepEqual(state.files, {'/External/Testing/nextcloud/db/rows': 'mine'})
+	assert.equal(state.lostData, undefined)
+})
+
+test('refuses a move without enough internal space, before changing anything', async () => {
+	const {state, signIn, move} = await start({...ON_DRIVE, free: 4 * 1024 ** 3})
+	await signIn()
+	assert.match((await move('nextcloud', null))[0].error, /4\.0 GB free/)
+	assert.deepEqual(state.changes, [])
+})
+
+test('refuses to move onto an existing folder, or to a place it did not offer', async () => {
+	const {state, signIn, move} = await start({folders: NEXTCLOUD, files: {'/Apps/nextcloud/data/db/rows': 'live'}, installed: {nextcloud: null}})
+	await signIn()
+	assert.match((await move('nextcloud', '/External/Testing'))[0].error, /already has a folder named nextcloud/)
+	assert.match((await move('nextcloud', null)).error, /cannot be moved there/)
+	assert.match((await move('nextcloud', '/Home')).error, /cannot be moved there/)
+	assert.deepEqual(state.changes, [])
+})
+
+test('waits for umbrelOS when the connection drops during a move', async () => {
+	const {state, signIn, move} = await start({...ON_DRIVE, dropMove: true})
+	await signIn()
+	const [item] = await move('nextcloud', null)
+	assert.equal(item.status, 'done', item.error)
+	assert.equal(state.installed.nextcloud, null)
 })
