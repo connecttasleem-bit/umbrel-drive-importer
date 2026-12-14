@@ -14,10 +14,10 @@ export class Umbrel {
 	}
 
 	// node:http has no response timeout, which matters because installs are slow.
-	#request(method, path, {body, contentType} = {}) {
+	#request(method, path, {body, contentType, bearer = true} = {}) {
 		return new Promise((resolve, reject) => {
 			const headers = {Accept: 'application/json'}
-			if (this.#token) headers.Authorization = `Bearer ${this.#token}`
+			if (this.#token && bearer) headers.Authorization = `Bearer ${this.#token}`
 			if (this.#cookie) headers.Cookie = this.#cookie
 			if (body !== undefined) {
 				headers['Content-Type'] = contentType
@@ -84,7 +84,11 @@ export class Umbrel {
 	}
 
 	async readFile(path) {
-		const response = await this.#request('GET', `/api/files/download?path=${encodeURIComponent(path)}`)
+		// Downloads refuse the normal token. They take the session cookie together
+		// with a separate token in the address, as umbrelOS's own pages do.
+		const token = await this.query('user.getHttpApiToken')
+		const search = new URLSearchParams({path, token})
+		const response = await this.#request('GET', `/api/files/download?${search}`, {bearer: false})
 		if (response.status !== 200) throw new Error(`Could not read ${path}`)
 		return response.text
 	}

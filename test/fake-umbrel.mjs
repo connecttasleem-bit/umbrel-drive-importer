@@ -77,6 +77,7 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 			state.moving = null
 			return true
 		},
+		'user.getHttpApiToken': () => 'url-token',
 		'user.logout': () => true,
 	}
 	const server = http.createServer(async (request, response) => {
@@ -89,9 +90,15 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 			if (state.login.password !== 'test-password') return reply(401, {error: {message: 'Incorrect password', data: {code: 'UNAUTHORIZED'}}})
 			return reply(200, {result: {data: 'token'}}, {'Set-Cookie': 'UMBREL_BROWSER_SESSION=session; HttpOnly; Path=/'})
 		}
+		if (url.pathname === '/api/files/download') {
+			// Like umbrelOS: the cookie and address token work, the normal token does not.
+			const allowed = !request.headers.authorization && request.headers.cookie === 'UMBREL_BROWSER_SESSION=session' && url.searchParams.get('token') === 'url-token'
+			const path = url.searchParams.get('path')
+			if (!allowed) return reply(401, {error: 'unauthorized'})
+			return path in state.files ? reply(200, state.files[path]) : reply(404, {error: 'not found'})
+		}
 		if (state.expired || request.headers.authorization !== 'Bearer token' || request.headers.cookie !== 'UMBREL_BROWSER_SESSION=session') return reply(401, {error: {message: 'Invalid token', data: {code: 'UNAUTHORIZED'}}})
 		const path = url.searchParams.get('path')
-		if (url.pathname === '/api/files/download') return path in state.files ? reply(200, state.files[path]) : reply(404, {error: 'not found'})
 		if (url.pathname === '/api/files/upload') {
 			if (path in state.files) return reply(400, {error: '[destination-already-exists]'})
 			state.changes.push(path)
