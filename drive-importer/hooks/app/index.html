@@ -26,6 +26,11 @@
 	.panel fieldset { border: 0; margin: 0; padding: 0; }
 	.panel legend { font-weight: 600; padding: 0; }
 	.panel p { font-size: 14px; margin: 8px 0 0; }
+	.place, .chooser { margin-top: 12px; }
+	.folders { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; max-height: 260px; overflow-y: auto; }
+	.folders button { font-size: 14px; font-weight: 500; padding: 7px 12px; overflow-wrap: anywhere; text-align: left; }
+	.folders small { align-self: center; }
+	.chooser input { flex: 1 1 180px; width: auto !important; min-width: 0; }
 	.panel .actions { margin: 14px 0 0; }
 	.panel .check { margin-top: 12px; font-size: 14px; overflow-wrap: anywhere; }
 	.panel .field { display: grid; gap: 6px; max-width: 360px; margin-top: 12px; font-size: 14px; font-weight: 600; }
@@ -147,7 +152,7 @@ async function scan() {
 			el('p', {textContent: drives.length === 0 ? 'No external drive is connected to your Umbrel.' : `No apps were found on ${drives.map(({name}) => name).join(', ')}.`}),
 			...defaultSection(),
 			...moveSection(movable),
-			...sharingSection(drives),
+			...sharingSection(),
 			el('div', {className: 'actions'}, button('Scan again', scan, true), signOut))
 		return
 	}
@@ -194,7 +199,7 @@ async function scan() {
 		...(boxes.size ? [el('div', {className: 'actions'}, connectButton)] : []),
 		...defaultSection(),
 		...moveSection(movable),
-		...sharingSection(drives),
+		...sharingSection(),
 		el('div', {className: 'actions'}, button('Scan again', scan), signOut),
 		warning())
 }
@@ -308,9 +313,70 @@ function defaultSection() {
 	return [el('h2', {textContent: 'Default location for new apps'}), el('ul', {}, panel)]
 }
 
-function sharingSection(drives) {
-	if (drives.length === 0) return []
-	const card = el('ul', {}, el('li', {className: 'panel'}, el('small', {textContent: 'Checking shared folders'})))
+const INTERNAL_NOTE = 'This folder is on the internal drive, so a backup there is lost if you erase or replace that drive.'
+const isInternal = (path) => path === '/Home' || path.startsWith('/Home/')
+
+// Shows folders one level at a time. Calls choose(path) with the picked folder.
+function folderChooser({start, action, needsWriting, choose, cancel}) {
+	const box = el('div', {className: 'chooser'})
+	const problem = el('small', {className: 'bad', role: 'alert'})
+
+	async function go(path) {
+		for (const node of box.querySelectorAll('button')) node.disabled = true
+		let here
+		try {
+			here = await api('POST', '/api/folders', {path})
+		} catch (error) {
+			// The suggested folder may not exist yet, so begin at the top instead.
+			if (!box.hasChildNodes()) return go(null)
+			problem.textContent = error.message
+			for (const node of box.querySelectorAll('button')) node.disabled = false
+			return
+		}
+		problem.textContent = ''
+		const usable = here.path !== null && (here.writable || !needsWriting)
+		const pick = button(action, async () => {
+			pick.disabled = true
+			problem.textContent = ''
+			try {
+				await choose(here.path)
+			} catch (error) {
+				problem.textContent = error.message
+				pick.disabled = false
+			}
+		}, true)
+		pick.disabled = !usable
+		const extra = el('div')
+		const create = button('New folder', () => {
+			const name = el('input', {type: 'text', maxLength: 100, ariaLabel: 'New folder name', placeholder: 'Folder name'})
+			const add = button('Create', async () => {
+				add.disabled = true
+				try {
+					go((await api('POST', '/api/folders/create', {parent: here.path, name: name.value})).path)
+				} catch (error) {
+					problem.textContent = error.message
+					add.disabled = false
+				}
+			})
+			name.onkeydown = (event) => { if (event.key === 'Enter') add.click() }
+			extra.replaceChildren(el('div', {className: 'actions'}, name, add))
+			name.focus()
+		})
+		box.replaceChildren(
+			el('strong', {textContent: here.path ?? 'Choose a place'}),
+			el('div', {className: 'folders'},
+				here.path === null ? '' : button('\u2190 Back', () => go(here.parent)),
+				...here.folders.map((folder) => button(folder.name, () => go(folder.path))),
+				here.folders.length ? '' : el('small', {textContent: 'No folders inside'})),
+			here.path && needsWriting && isInternal(here.path) ? el('p', {textContent: INTERNAL_NOTE}) : '',
+			extra, problem,
+			el('div', {className: 'actions'}, pick, needsWriting && usable ? create : '', button('Cancel', cancel)))
+	}
+	go(start)
+	return box
+}
+
+function sharingSection() {	const card = el('ul', {}, el('li', {className: 'panel'}, el('small', {textContent: 'Checking shared folders'})))
 	const check = (label, checked) => {
 		const box = el('input', {type: 'checkbox', checked})
 		return {box, row: el('label', {className: 'check'}, box, label)}
@@ -320,6 +386,9 @@ function sharingSection(drives) {
 		return {input, row: el('label', {className: 'field', hidden: true}, label, input)}
 	}
 
+	// Backups the person located by hand. Kept until the page is scanned again.
+	let found = []
+
 	async function load(message) {
 		let status
 		try {
@@ -327,8 +396,11 @@ function sharingSection(drives) {
 		} catch (error) {
 			return card.replaceChildren(el('li', {className: 'panel'}, el('small', {className: 'bad', textContent: error.message})))
 		}
-		const {shares, backups} = status
+		const {shares} = status
+		const backups = [...status.backups, ...found.filter(({path}) => !status.backups.some((known) => known.path === path))]
+		let folder = status.folder
 		const panel = el('div')
+		const finder = el('div')
 		const backupButton = button('Back up', showBackup)
 		backupButton.disabled = shares.length === 0
 		card.replaceChildren(
@@ -342,10 +414,26 @@ function sharingSection(drives) {
 				const restoreButton = button('Restore', () => showRestore(backup, details, restoreButton))
 				return el('li', {className: 'panel'},
 					el('strong', {textContent: `Backup from ${new Date(backup.createdAt).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'})}`}),
-					el('small', {textContent: `On ${backup.drive}`}),
+					el('small', {textContent: backup.folder}),
 					details,
 					el('div', {className: 'actions'}, restoreButton))
-			}))
+			}),
+			el('li', {className: 'panel'}, finder))
+		const showFinder = () => finder.replaceChildren(
+			el('small', {textContent: 'Saved a backup somewhere else?'}),
+			el('div', {className: 'actions'}, button('Find a backup', () => finder.replaceChildren(folderChooser({
+				start: null,
+				action: 'Look in this folder',
+				needsWriting: false,
+				cancel: showFinder,
+				async choose(path) {
+					const result = await api('POST', '/api/sharing/find', {folder: path})
+					if (result.backups.length === 0) throw new Error('No file sharing backups in this folder')
+					found = [...result.backups, ...found.filter((backup) => backup.folder !== path)]
+					await load(result.backups.length === 1 ? '1 backup found' : `${result.backups.length} backups found`)
+				},
+			})))))
+		showFinder()
 		const reset = () => panel.replaceChildren(el('div', {className: 'actions'}, backupButton))
 		reset()
 
@@ -354,22 +442,38 @@ function sharingSection(drives) {
 			const passphrase = secret('Choose a passphrase, at least 8 characters', 'new-password')
 			const help = el('p', {hidden: true, textContent: 'The password is encrypted with this passphrase. You need it to restore the password, and it cannot be recovered.'})
 			include.box.onchange = () => { passphrase.row.hidden = help.hidden = !include.box.checked }
-			panel.replaceChildren(include.row, passphrase.row, help, el('div', {className: 'actions'},
-				...drives.map((drive) => {
-					const save = button(`Save to ${drive.name}`, async () => {
-						save.disabled = true
-						fail()
-						try {
-							await api('POST', '/api/sharing/backup', {drive: drive.path, ...(include.box.checked ? {passphrase: passphrase.input.value} : {})})
-							await load('Backup saved')
-						} catch (error) {
-							fail(error.message)
-							save.disabled = false
-						}
-					}, true)
-					return save
-				}),
-				button('Cancel', reset)))
+			const save = button('Save backup', async () => {
+				save.disabled = true
+				fail()
+				try {
+					await api('POST', '/api/sharing/backup', {folder, ...(include.box.checked ? {passphrase: passphrase.input.value} : {})})
+					await load(`Backup saved in ${folder}`)
+				} catch (error) {
+					fail(error.message)
+					save.disabled = false
+				}
+			}, true)
+			const actions = el('div', {className: 'actions'}, save, button('Cancel', reset))
+			const place = el('div', {className: 'place'})
+			const showPlace = () => {
+				actions.hidden = false
+				place.replaceChildren(
+					el('strong', {textContent: 'Save in'}),
+					el('small', {textContent: folder}),
+					isInternal(folder) ? el('p', {textContent: INTERNAL_NOTE}) : '',
+					el('div', {className: 'actions'}, button('Change folder', () => {
+						actions.hidden = true
+						place.replaceChildren(folderChooser({
+							start: folder,
+							action: 'Use this folder',
+							needsWriting: true,
+							cancel: showPlace,
+							async choose(path) { folder = path; showPlace() },
+						}))
+					})))
+			}
+			showPlace()
+			panel.replaceChildren(place, include.row, passphrase.row, help, actions)
 		}
 	}
 

@@ -27,8 +27,9 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 		'files.externalDevices': () => !state.drives ? [] : [{partitions: [{mountpoints: ['/External/Testing'], filesystemUuid: UUID, supportsAppDataRoot: supported}]}],
 		'files.list': ({path}) => {
 			const files = children(path)
-			if (files.length === 0 && !state.folders.has(path) && path !== '/External/Testing') throw new Error('[does-not-exist]')
-			return {files}
+			if (files.length === 0 && !state.folders.has(path) && path !== '/External/Testing' && path !== '/Home') throw new Error('[does-not-exist]')
+			const readOnly = /^\/(External|Network(\/[^/]+)?)$/.test(path) || Object.values(state.installed).some((root) => root && `${path}/`.startsWith(`${root}/`))
+			return {files, operations: readOnly ? ['copy'] : ['copy', 'writable']}
 		},
 		'files.shares': () => state.shares.map((path) => ({path})),
 		'files.sharePassword': () => state.sharePassword,

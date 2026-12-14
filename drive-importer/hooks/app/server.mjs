@@ -15,8 +15,8 @@ const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, settleMs}) {
 	const umbrel = new Umbrel(umbrelUrl)
 	const importer = createImporter({umbrel, knownApps: JSON.parse(file('known-apps.json')), pollMs})
-	const sharing = createSharing({umbrel})
 	const storage = createStorage(dataFolder)
+	const sharing = createSharing({umbrel, storage})
 	const defaultDrive = createDefaultDrive({umbrel, importer, storage, settleMs})
 	const page = file('index.html')
 	let job = null
@@ -131,6 +131,9 @@ export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, s
 			return defaultDrive.status()
 		},
 		'GET /api/sharing': async () => sharing.status(),
+		'POST /api/folders': async ({path}) => sharing.browse({path}),
+		'POST /api/folders/create': async (input) => sharing.createFolder(input),
+		'POST /api/sharing/find': async (input) => sharing.find(input),
 		'POST /api/sharing/backup': async (input) => sharing.backup(input),
 		'POST /api/sharing/preview': async (input) => sharing.preview(input),
 		'POST /api/sharing/restore': async (input) => sharing.restore(input),

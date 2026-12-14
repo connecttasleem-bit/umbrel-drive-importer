@@ -41,8 +41,11 @@ To keep working after a restart, Drive Importer stays signed in while a default 
 
 ## Back up file sharing settings
 
-Under **File sharing settings**, choose **Back up** to save the list of folders you share on your network from Files. The backup goes to `Drive Importer Backups` on the external drive, so you can restore it after a reinstall. It holds folder paths only, not the files in them.
+Under **File sharing settings**, choose **Back up** to save the list of folders you share on your network from Files. It holds folder paths only, not the files in them.
 
+The backup goes to `Drive Importer Backups` on the external drive unless you select **Change folder**. You can save on an external drive, on a connected network device or in Home, and make a new folder there. Home is on the internal drive, so a backup there is lost if you erase that drive.
+
+- Backups in the standard folder and in the folder you used last are listed for you. For any other folder, for example after a reinstall, select **Find a backup**.
 - You can also save the sharing password. It is encrypted with a passphrase you choose (scrypt and AES-256-GCM). Without the passphrase it cannot be recovered.
 - Restoring adds the folders you tick and never stops sharing anything. Folders that no longer exist are skipped.
 - Not included: shares that belong to other Umbrel users, folders shared with other Umbrel users, and connections from Umbrel to other network devices.

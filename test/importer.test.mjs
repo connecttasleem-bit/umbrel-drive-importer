@@ -194,13 +194,14 @@ test('waits for umbrelOS when the connection drops during a move', async () => {
 
 const SHARED = {folders: ['/External/Testing/media', '/Home/Photos', '/Apps/x/y'], shares: ['/Home/Photos', '/External/Testing/media']}
 const DRIVE = '/External/Testing'
+const BACKUPS = `${DRIVE}/Drive Importer Backups`
 // Moves the drive's backup to a fresh install, as a reinstall would.
 const reinstall = (state, options = {}) => start({folders: [...SHARED.folders, `${DRIVE}/Drive Importer Backups`], files: Object.fromEntries(Object.entries(state.files).filter(([path]) => path.startsWith(DRIVE))), ...options})
 
 test('backs up shared folders and restores them after a reinstall', async () => {
 	const before = await start(SHARED)
 	await before.signIn()
-	const {path} = await before.request('POST', '/api/sharing/backup', {drive: DRIVE})
+	const {path} = await before.request('POST', '/api/sharing/backup', {folder: BACKUPS})
 	assert.ok(!before.state.files[path].includes('old-share-password'))
 	assert.deepEqual(JSON.parse(before.state.files[path]).folders, SHARED.shares)
 
@@ -221,8 +222,8 @@ test('backs up shared folders and restores them after a reinstall', async () => 
 test('encrypts the sharing password, and a wrong passphrase changes nothing', async () => {
 	const before = await start(SHARED)
 	await before.signIn()
-	assert.match((await before.request('POST', '/api/sharing/backup', {drive: DRIVE, passphrase: 'short'})).error, /at least 8/)
-	const {path} = await before.request('POST', '/api/sharing/backup', {drive: DRIVE, passphrase: 'correct horse'})
+	assert.match((await before.request('POST', '/api/sharing/backup', {folder: BACKUPS, passphrase: 'short'})).error, /at least 8/)
+	const {path} = await before.request('POST', '/api/sharing/backup', {folder: BACKUPS, passphrase: 'correct horse'})
 	assert.ok(!before.state.files[path].includes('old-share-password') && !before.state.files[path].includes('correct horse'))
 
 	const fresh = await reinstall(before.state, {sharePassword: 'new'})
@@ -253,10 +254,10 @@ test('opens only real backups', async () => {
 	const {signIn, request} = await start({...SHARED, files: {[path]: '{"folders":"x"}', '/Home/Photos/a.json': '{}'}})
 	await signIn()
 	assert.match((await request('POST', '/api/sharing/preview', {path})).error, /damaged/)
-	assert.match((await request('POST', '/api/sharing/preview', {path: '/Home/Photos/a.json'})).error, /no longer/)
+	assert.match((await request('POST', '/api/sharing/preview', {path: '/Home/Photos/a.json'})).error, /no longer there/)
 	const none = await start({folders: ['/External/Testing/media']})
 	await none.signIn()
-	assert.match((await none.request('POST', '/api/sharing/backup', {drive: DRIVE})).error, /nothing to back up/)
+	assert.match((await none.request('POST', '/api/sharing/backup', {folder: BACKUPS})).error, /nothing to back up/)
 })
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -352,4 +353,44 @@ test('signing out pauses the default until the next sign-in', async () => {
 	assert.equal(state.installed.dumbpad, null)
 	await signIn()
 	await until(() => state.installed.dumbpad)
+})
+
+test('saves a backup in a chosen folder, remembers it, and finds it after a reinstall', async () => {
+	const custom = '/Network/nas.local/Family/Umbrel settings'
+	const network = ['/Network/nas.local/Family/media']
+	const before = await start({...SHARED, folders: [...SHARED.folders, ...network]})
+	await before.signIn()
+	assert.equal((await before.request('GET', '/api/sharing')).folder, BACKUPS)
+	assert.equal((await before.request('POST', '/api/folders/create', {parent: '/Network/nas.local/Family', name: ' Umbrel settings '})).path, custom)
+	const {path} = await before.request('POST', '/api/sharing/backup', {folder: custom})
+	assert.ok(path.startsWith(`${custom}/file-sharing-`))
+	const status = await before.request('GET', '/api/sharing')
+	assert.deepEqual([status.folder, status.backups.map(({folder}) => folder)], [custom, [custom]])
+
+	const fresh = await start({folders: [...SHARED.folders, custom], files: {[path]: before.state.files[path]}})
+	await fresh.signIn()
+	assert.deepEqual((await fresh.request('GET', '/api/sharing')).backups, [])
+	const {backups} = await fresh.request('POST', '/api/sharing/find', {folder: custom})
+	assert.equal(backups[0].path, path)
+	assert.equal((await fresh.request('POST', '/api/sharing/restore', {path, folders: ['/Home/Photos']})).results[0].ok, true)
+})
+
+test('the folder chooser offers only places a backup can go', async () => {
+	const {state, signIn, request} = await start({...SHARED, folders: [...SHARED.folders, ...NEXTCLOUD, '/External/Testing/lost+found', '/Network/nas.local/Family'], installed: {nextcloud: '/External/Testing/nextcloud'}})
+	await signIn()
+	const browse = (path) => request('POST', '/api/folders', {path})
+	assert.deepEqual((await browse(null)).folders.map(({path}) => path), ['/External/Testing', '/Network', '/Home'])
+	const drive = await browse('/External/Testing')
+	assert.deepEqual([drive.parent, drive.writable, drive.folders.map(({name}) => name)], [null, true, ['media']])
+	assert.equal((await browse('/Network/nas.local')).writable, false)
+	assert.equal((await browse('/Network/nas.local/Family')).writable, true)
+	for (const path of ['/Apps', '/External', '/Home/../Apps', '/Home//x', '/Homes', 7]) assert.match((await browse(path)).error, /Choose a folder/, String(path))
+	assert.match((await browse('/External/Testing/nextcloud/db')).error, /belongs to an app/)
+
+	const before = state.changes.length
+	for (const folder of ['/External/Testing/nextcloud', '/External/Testing/gone', '/Network/nas.local', '/Apps/x', undefined]) {
+		assert.ok((await request('POST', '/api/sharing/backup', {folder})).error, String(folder))
+	}
+	for (const name of ['../x', 'a/b', '', '.hidden', 'Media']) assert.ok((await request('POST', '/api/folders/create', {parent: '/External/Testing', name})).error, name)
+	assert.equal(state.changes.length, before)
 })
