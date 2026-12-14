@@ -7,14 +7,17 @@
 const SETTLED = ['ready', 'running', 'stopped']
 const CHANGING = ['installing', 'updating', 'uninstalling']
 const MAX_RECENT = 8
+// How often to look again when an unplugged drive or another app is in the way.
+const BLOCKED_MS = 60 * 1000
 
-export function createDefaultDrive({umbrel, importer, storage, settleMs = 2 * 60 * 1000}) {
+export function createDefaultDrive({umbrel, importer, storage, settleMs = 2 * 60 * 1000, blockedMs = BLOCKED_MS}) {
 	// {drive: {filesystemUuid, name}, known: [ids], recent: [{id, name, status, error}]}
 	let config = storage.read('default-drive')
 	// When each new app was first seen settled. Starts again after a restart.
 	const settledSince = new Map()
 	let waiting = []
 	let moving = null
+	let connected = true
 
 	const save = () => storage.write('default-drive', config)
 	const listApps = () => umbrel.query('apps.list')
@@ -34,16 +37,19 @@ export function createDefaultDrive({umbrel, importer, storage, settleMs = 2 * 60
 		config.recent = [{id: app.id, name: app.name, status, drive: config.drive.name, ...(error ? {error} : {})}, ...config.recent.filter(({id}) => id !== app.id)].slice(0, MAX_RECENT)
 	}
 
+	const findDrive = async () => {
+		const drive = (await getDrives()).find(({filesystemUuid}) => filesystemUuid === config?.drive.filesystemUuid)
+		connected = Boolean(drive)
+		return drive
+	}
+
+	// Known without asking umbrelOS, so an open page can read it often.
+	const activity = () => ({drive: config?.drive ?? null, connected, waiting, moving, recent: config?.recent ?? []})
+
 	const status = async () => {
 		const drives = await getDrives()
-		return {
-			drives: drives.map(({name, filesystemUuid}) => ({name, filesystemUuid})),
-			drive: config?.drive ?? null,
-			connected: Boolean(config) && drives.some(({filesystemUuid}) => filesystemUuid === config.drive.filesystemUuid),
-			waiting,
-			moving,
-			recent: config?.recent ?? [],
-		}
+		connected = drives.some(({filesystemUuid}) => filesystemUuid === config?.drive.filesystemUuid)
+		return {...activity(), drives: drives.map(({name, filesystemUuid}) => ({name, filesystemUuid}))}
 	}
 
 	const set = async (filesystemUuid) => {
@@ -64,9 +70,17 @@ export function createDefaultDrive({umbrel, importer, storage, settleMs = 2 * 60
 		config = next
 	}
 
-	// Handles at most one app at a time. Returns without acting when it must wait.
+	// An install is starting, so this app is new even if it was here before.
+	const markNew = (id) => {
+		if (!config?.known.includes(id)) return
+		config.known = config.known.filter((known) => known !== id)
+		save()
+	}
+
+	// Handles at most one app at a time. Returns how many milliseconds to wait
+	// before the next check, or null when there is nothing to wait for.
 	const check = async () => {
-		if (!config) return
+		if (!config) return null
 		const apps = await listApps()
 		const installed = new Set(apps.map(({id}) => id))
 		// Forget uninstalled apps, so installing one again counts as new.
@@ -92,11 +106,13 @@ export function createDefaultDrive({umbrel, importer, storage, settleMs = 2 * 60
 			}
 		}
 		waiting = candidates.map(({id, name}) => ({id, name}))
-		if (apps.some(({state}) => CHANGING.includes(state))) return
-		const app = candidates.find(({id}) => settledSince.has(id) && Date.now() - settledSince.get(id) >= settleMs)
-		if (!app) return
-		const drive = (await getDrives()).find(({filesystemUuid}) => filesystemUuid === config?.drive.filesystemUuid)
-		if (!drive) return
+		if (candidates.length === 0) return null
+		if (apps.some(({state}) => CHANGING.includes(state))) return blockedMs
+		const remaining = (id) => (settledSince.has(id) ? Math.max(0, settledSince.get(id) + settleMs - Date.now()) : blockedMs)
+		const app = candidates.find(({id}) => remaining(id) === 0)
+		if (!app) return Math.min(...candidates.map(({id}) => remaining(id)))
+		const drive = await findDrive()
+		if (!drive) return blockedMs
 
 		moving = {id: app.id, name: app.name, progress: 0}
 		waiting = waiting.filter(({id}) => id !== app.id)
@@ -112,10 +128,13 @@ export function createDefaultDrive({umbrel, importer, storage, settleMs = 2 * 60
 			settledSince.delete(app.id)
 		}
 		markKnown(app.id)
+		return waiting.length ? 0 : null
 	}
 
 	return {
 		status,
+		activity,
+		markNew,
 		set,
 		check,
 		markKnown,

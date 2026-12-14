@@ -7,7 +7,8 @@ export const UUID = 'uuid-1'
 const GB = 1024 ** 3
 
 export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = {}, failInstall = [], supported = true, ignoreLink = false, free = 100 * GB, dropMove = false, shares = [], sharePassword = 'old-share-password'}) {
-	const state = {folders: new Set(folders), files: {...files}, installed: {...installed}, changes: [], states: {}, drives: true, shares: [...shares], sharePassword}
+	const streams = new Set()
+	const state = {folders: new Set(folders), files: {...files}, installed: {...installed}, changes: [], states: {}, requests: [], drives: true, shares: [...shares], sharePassword}
 	const store = ['nextcloud', 'dumbpad', 'bitcoin', 'electrs', 'not-supported'].map((id) => ({id, name: id, icon: '', version: '1', dependencies: dependencies[id] ?? []}))
 	const children = (path) => {
 		const result = new Map()
@@ -82,8 +83,13 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 		'user.renewToken': () => { state.renewed = true; return 'token' },
 		'user.logout': () => true,
 	}
+	// What umbrelOS pushes when an app changes.
+	state.emit = (appId, status) => { for (const stream of streams) stream.write(`data: ${JSON.stringify({appId, state: status})}\n\n\n`) }
+	state.dropStreams = () => { for (const stream of streams) stream.destroy() }
+	state.streams = streams
 	const server = http.createServer(async (request, response) => {
 		const url = new URL(request.url, 'http://x')
+		state.requests.push(url.pathname)
 		let body = ''
 		for await (const chunk of request) body += chunk
 		const reply = (status, data, headers = {}) => response.writeHead(status, headers).end(typeof data === 'string' ? data : JSON.stringify(data))
@@ -100,6 +106,11 @@ export function fakeUmbrel({folders, files = {}, installed = {}, dependencies = 
 			return path in state.files ? reply(200, state.files[path]) : reply(404, {error: 'not found'})
 		}
 		if (state.expired || request.headers.authorization !== 'Bearer token' || request.headers.cookie !== 'UMBREL_BROWSER_SESSION=session') return reply(401, {error: {message: 'Invalid token', data: {code: 'UNAUTHORIZED'}}})
+		if (url.pathname === '/trpc/eventBus.listen') {
+			response.writeHead(200, {'Content-Type': 'text/event-stream'}).write('event: connected\ndata: {}\n\n\n')
+			streams.add(response)
+			return response.on('close', () => streams.delete(response))
+		}
 		const path = url.searchParams.get('path')
 		if (url.pathname === '/api/files/upload') {
 			if (path in state.files) return reply(400, {error: '[destination-already-exists]'})

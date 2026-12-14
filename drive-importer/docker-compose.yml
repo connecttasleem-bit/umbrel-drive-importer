@@ -9,10 +9,14 @@ services:
   web:
     image: node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
     user: "1000:1000"
-    init: true
     restart: on-failure
     read_only: true
-    command: ["node", "/app/server.mjs"]
+    # Keep the JavaScript heap small, and allow memory to be given back after use.
+    command: ["node", "--max-old-space-size=64", "--max-semi-space-size=1", "--optimize-for-size", "--v8-pool-size=1", "--expose-gc", "/app/server.mjs"]
+    # Upper limits. Normal use is far below them. Other apps get the CPU first.
+    mem_limit: 160m
+    cpu_shares: 128
+    pids_limit: 64
     # umbrelOS app updates only copy certain paths. "hooks" is one of them.
     volumes:
       - ${APP_DATA_DIR}/hooks/app:/app:ro
@@ -23,3 +27,5 @@ services:
     environment:
       UMBREL_URL: "http://host.docker.internal"
       DATA_FOLDER: "/data"
+      # One background thread is enough. The default is four.
+      UV_THREADPOOL_SIZE: "1"

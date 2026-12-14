@@ -29,7 +29,7 @@ const linksTo = (settings, path) =>
 
 const gigabytes = (bytes) => `${(bytes / 1024 ** 3).toFixed(1)} GB`
 
-export function createImporter({umbrel, knownApps, pollMs = 1500}) {
+export function createImporter({umbrel, readKnownApps, pollMs = 1500}) {
 	const sleep = () => new Promise((resolve) => setTimeout(resolve, pollMs))
 
 	const list = async (path) => {
@@ -43,6 +43,7 @@ export function createImporter({umbrel, knownApps, pollMs = 1500}) {
 			umbrel.query('appStore.registry'),
 			umbrel.query('apps.list'),
 		])
+		const knownApps = readKnownApps()
 		const storeApps = new Map()
 		for (const {apps} of registry) for (const app of apps) if (!storeApps.has(app.id)) storeApps.set(app.id, app)
 		const installedApps = new Map(installed.map((app) => [app.id, app]))

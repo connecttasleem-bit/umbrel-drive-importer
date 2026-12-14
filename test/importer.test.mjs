@@ -19,7 +19,7 @@ async function start(options) {
 
 // Starts Drive Importer. Call it again with the same folder to act as a restart.
 async function open(umbrelUrl, dataFolder) {
-	const app = createServer({umbrelUrl, pollMs: 20, checkMs: 20, settleMs: 100, dataFolder})
+	const app = createServer({umbrelUrl, pollMs: 20, settleMs: 100, blockedMs: 50, watch: {gatherMs: 10, reconnectMs: 20}, dataFolder})
 	const base = await listen(app)
 	servers.push(app)
 	const request = async (method, path, body, headers = {'X-Drive-Importer': '1'}) => {
@@ -263,7 +263,7 @@ test('opens only real backups', async () => {
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const until = async (check) => { for (let i = 0; i < 100; i++) { if (await check()) return; await wait(20) } assert.fail('timed out') }
 // What installing from the App Store leaves behind.
-const installFromStore = (state, id, status = 'ready') => { state.folders.add(`/Apps/${id}`); state.installed[id] = null; state.states[id] = status; state.files[`/Apps/${id}/data/db/new`] = id }
+const installFromStore = (state, id, status = 'ready') => { state.folders.add(`/Apps/${id}`); state.installed[id] = null; state.states[id] = status; state.files[`/Apps/${id}/data/db/new`] = id; state.emit(id, status) }
 const ON_INTERNAL = {folders: ['/External/Testing/media'], files: {'/Apps/nextcloud/data/db/rows': 'mine'}, installed: {nextcloud: null}}
 const setDefault = (request, filesystemUuid = UUID) => request('POST', '/api/default-drive', {filesystemUuid})
 
@@ -275,6 +275,7 @@ test('moves only newly installed apps to the default drive, after their first st
 	await wait(250)
 	assert.deepEqual(state.changes, [])
 	state.states.dumbpad = 'ready'
+	state.emit('dumbpad', 'ready')
 	await wait(50)
 	assert.deepEqual(state.changes, [])
 	assert.deepEqual((await request('GET', '/api/default-drive')).waiting.map(({id}) => id), ['dumbpad'])
@@ -393,4 +394,61 @@ test('the folder chooser offers only places a backup can go', async () => {
 	}
 	for (const name of ['../x', 'a/b', '', '.hidden', 'Media']) assert.ok((await request('POST', '/api/folders/create', {parent: '/External/Testing', name})).error, name)
 	assert.equal(state.changes.length, before)
+})
+
+test('asks umbrelOS for nothing while nothing happens', async () => {
+	const {state, signIn, request} = await start(ON_INTERNAL)
+	await signIn()
+	await setDefault(request)
+	await until(() => state.requests.includes('/trpc/apps.list') && state.streams.size === 1)
+	await wait(200)
+	state.requests.length = 0
+	for (let i = 0; i < 5; i++) assert.equal((await request('GET', '/api/default-drive/activity')).drive.name, 'Testing')
+	await wait(500)
+	assert.deepEqual(state.requests, [])
+
+	// Turning it off closes the connection too.
+	await setDefault(request, null)
+	await until(() => state.streams.size === 0)
+})
+
+test('reconnects after umbrelOS drops the connection, and catches up', async () => {
+	const {state, signIn, request} = await start(ON_INTERNAL)
+	await signIn()
+	await setDefault(request)
+	await until(() => state.streams.size === 1)
+	state.dropStreams()
+	installFromStore(state, 'dumbpad')
+	await until(() => state.installed.dumbpad)
+	await until(() => state.streams.size === 1)
+})
+
+test('moves an app again when it was uninstalled and installed again', async () => {
+	const {state, signIn, request} = await start(ON_INTERNAL)
+	await signIn()
+	await setDefault(request)
+	await until(() => state.streams.size === 1)
+	await wait(50)
+	installFromStore(state, 'nextcloud', 'installing')
+	await wait(50)
+	state.states.nextcloud = 'ready'
+	state.emit('nextcloud', 'ready')
+	await until(() => state.installed.nextcloud)
+})
+
+test('stops watching when umbrelOS ends the session', async () => {
+	const folder = mkdtempSync(join(tmpdir(), 'drive-importer-'))
+	const first = await start(ON_INTERNAL)
+	const {signIn, request} = await first.restart(folder)
+	await signIn()
+	await setDefault(request)
+	await until(() => first.state.streams.size === 1)
+	first.state.expired = true
+	first.state.dropStreams()
+	await until(async () => !(await request('GET', '/api/status')).signedIn)
+	assert.deepEqual(readdirSync(folder), ['default-drive.json'])
+	await wait(50)
+	first.state.requests.length = 0
+	await wait(200)
+	assert.deepEqual(first.state.requests, [])
 })

@@ -4,7 +4,6 @@
 // drive or another network device it survives a reinstall.
 // It lists folder paths only, never their contents. The sharing password is added
 // only on request, and only encrypted with a passphrase the person chooses.
-import {createCipheriv, createDecipheriv, randomBytes, scrypt} from 'node:crypto'
 import {promisify} from 'node:util'
 
 export const BACKUP_FOLDER = 'Drive Importer Backups'
@@ -13,9 +12,13 @@ const FORMAT = 'drive-importer-file-sharing'
 const MAX_BYTES = 1024 ** 2
 const MIN_PASSPHRASE = 8
 
-const deriveKey = (passphrase, salt) => promisify(scrypt)(passphrase, salt, 32, {N: 2 ** 15, r: 8, p: 1, maxmem: 2 ** 26})
+// Loaded only when a password is saved or restored, to keep idle memory low.
+const loadCrypto = () => import('node:crypto')
+
+const deriveKey = async (passphrase, salt) => promisify((await loadCrypto()).scrypt)(passphrase, salt, 32, {N: 2 ** 15, r: 8, p: 1, maxmem: 2 ** 26})
 
 const encrypt = async (text, passphrase) => {
+	const {createCipheriv, randomBytes} = await loadCrypto()
 	const salt = randomBytes(16)
 	const iv = randomBytes(12)
 	const cipher = createCipheriv('aes-256-gcm', await deriveKey(passphrase, salt), iv)
@@ -25,6 +28,7 @@ const encrypt = async (text, passphrase) => {
 }
 
 const decrypt = async (box, passphrase) => {
+	const {createDecipheriv} = await loadCrypto()
 	const decode = (key) => Buffer.from(String(box[key]), 'base64')
 	try {
 		const tag = decode('tag')

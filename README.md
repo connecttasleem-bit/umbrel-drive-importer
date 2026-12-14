@@ -54,6 +54,10 @@ The backup goes to `Drive Importer Backups` on the external drive unless you sel
 
 Before installing an app, it writes `/Apps/<id>/settings.yml` with the app's folder on the drive. umbrelOS 2.0.1 keeps that file during install, so the app starts on the existing data. This is not a documented umbrelOS feature, so test it again after major umbrelOS updates.
 
+## Resource use
+
+Without a default drive, Drive Importer does nothing in the background. With one, it keeps a single open connection on which umbrelOS reports app changes. It asks umbrelOS for nothing until an app changes, apart from one check an hour. Open pages pause while their tab is hidden. Memory is limited to 160 MB and normal use is far lower.
+
 ## Limits
 
 - **Uninstalling a connected app deletes its data on the drive.** umbrelOS does this, not the importer.

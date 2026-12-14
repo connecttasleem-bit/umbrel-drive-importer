@@ -86,6 +86,12 @@ async function api(method, path, body) {
 	return data
 }
 
+// Waits while this tab is in the background, so hidden tabs cause no work.
+const visible = () => new Promise((resolve) => {
+	if (!document.hidden) return resolve()
+	document.addEventListener('visibilitychange', () => resolve(visible()), {once: true})
+})
+
 const icon = (app) => el('img', {src: app.icon, alt: '', onerror() { this.style.visibility = 'hidden' }})
 const openLink = (app) => el('a', {href: `${location.protocol}//${location.hostname}:${app.port}${app.urlPath || ''}`, target: '_blank', rel: 'noopener', textContent: 'Open', ariaLabel: `Open ${app.name}`})
 
@@ -303,13 +309,18 @@ function defaultSection() {
 		showActivity(status)
 	}
 
-	const load = () => api('GET', '/api/default-drive')
 	const refresh = async () => {
+		await visible()
 		if (!panel.isConnected) return
-		if (saved !== null) await load().then(showActivity, () => {})
-		setTimeout(refresh, 5000)
+		let busy = false
+		if (saved !== null) {
+			const activity = await api('GET', '/api/default-drive/activity').catch(() => null)
+			if (activity) showActivity(activity)
+			busy = Boolean(activity?.moving)
+		}
+		setTimeout(refresh, busy ? 3000 : 15000)
 	}
-	load().then((status) => { showForm(status); setTimeout(refresh, 5000) }, (error) => panel.replaceChildren(el('small', {className: 'bad', textContent: error.message})))
+	api('GET', '/api/default-drive').then((status) => { showForm(status); setTimeout(refresh, 3000) }, (error) => panel.replaceChildren(el('small', {className: 'bad', textContent: error.message})))
 	return [el('h2', {textContent: 'Default location for new apps'}), el('ul', {}, panel)]
 }
 
@@ -535,6 +546,7 @@ function sharingSection() {	const card = el('ul', {}, el('li', {className: 'pane
 const warning = () => el('p', {className: 'note', textContent: 'Do not uninstall a connected app to disconnect it. umbrelOS deletes the app\u2019s data on the drive when you uninstall.'})
 
 async function watch() {
+	await visible()
 	let state
 	try {
 		state = await api('GET', '/api/status')

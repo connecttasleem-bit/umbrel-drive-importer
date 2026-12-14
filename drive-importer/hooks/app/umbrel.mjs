@@ -68,6 +68,43 @@ export class Umbrel {
 		return this.#unwrap(await this.#request('GET', `/trpc/${path}${search}`), path)
 	}
 
+	// Keeps one connection open and calls onEvent for each change umbrelOS reports.
+	// "closed" resolves when it ends, with an error if it could not be opened.
+	listen(event, {onOpen, onEvent}) {
+		const headers = {Accept: 'text/event-stream', Authorization: `Bearer ${this.#token}`, Cookie: this.#cookie}
+		const url = new URL(`/trpc/eventBus.listen?input=${encodeURIComponent(JSON.stringify({event}))}`, this.baseUrl)
+		let request
+		const closed = new Promise((resolve) => {
+			// Its own connection, so it never holds up other requests.
+			request = http.get(url, {headers, agent: false}, (response) => {
+				if (response.statusCode !== 200) {
+					response.resume()
+					if (response.statusCode === 401) this.#token = this.#cookie = null
+					return resolve(new Error(`Umbrel refused to report app changes (${response.statusCode})`))
+				}
+				// Lets the system notice when the other side is gone.
+				response.socket.setKeepAlive(true, 60_000)
+				response.setEncoding('utf8')
+				onOpen()
+				let buffer = ''
+				response.on('data', (chunk) => {
+					buffer += chunk
+					const messages = buffer.split('\n\n')
+					buffer = messages.pop()
+					for (const message of messages) {
+						// Named messages are about the connection itself, not app changes.
+						if (/^event:/m.test(message)) continue
+						const data = /^data: ?(.*)$/m.exec(message)?.[1]
+						if (data) onEvent(JSON.parse(data))
+					}
+				})
+				response.on('close', () => resolve())
+			})
+			request.on('error', () => resolve(Object.assign(new Error('Could not reach Umbrel'), {unreachable: true})))
+		})
+		return {closed, close: () => request.destroy()}
+	}
+
 	async mutate(path, input) {
 		const options = {contentType: 'application/json', body: JSON.stringify(input ?? {})}
 		return this.#unwrap(await this.#request('POST', `/trpc/${path}`, options), path)

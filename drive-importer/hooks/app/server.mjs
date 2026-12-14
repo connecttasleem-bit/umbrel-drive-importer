@@ -6,35 +6,78 @@ import {createImporter} from './importer.mjs'
 import {createSharing} from './sharing.mjs'
 import {createStorage} from './storage.mjs'
 import {Umbrel} from './umbrel.mjs'
+import {createWatcher} from './watcher.mjs'
 
 const IDLE_SIGN_OUT_MS = 30 * 60 * 1000
-// umbrelOS ends a session after 7 days without renewal.
-const RENEW_MS = 12 * 60 * 60 * 1000
+// After this much quiet, memory used for a scan or a move is given back.
+const TIDY_MS = 10 * 1000
+// An open page asks for these by itself, so they do not count as use.
+const QUIET = new Set(['/api/status', '/api/default-drive/activity'])
 const file = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 
-export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, settleMs}) {
+export function createServer({umbrelUrl, pollMs, dataFolder, settleMs, blockedMs, watch}) {
 	const umbrel = new Umbrel(umbrelUrl)
-	const importer = createImporter({umbrel, knownApps: JSON.parse(file('known-apps.json')), pollMs})
+	const importer = createImporter({umbrel, readKnownApps: () => JSON.parse(file('known-apps.json')), pollMs})
 	const storage = createStorage(dataFolder)
 	const sharing = createSharing({umbrel, storage})
-	const defaultDrive = createDefaultDrive({umbrel, importer, storage, settleMs})
-	const page = file('index.html')
+	const defaultDrive = createDefaultDrive({umbrel, importer, storage, settleMs, blockedMs})
 	let job = null
 	let lastUsed = Date.now()
-	let lastRenewed = 0
 
 	// The session is written down only while a default drive needs it.
 	const saveSession = () => {
 		if (defaultDrive.enabled && umbrel.signedIn) storage.write('session', umbrel.session)
 		else storage.remove('session')
 	}
-	if (defaultDrive.enabled) umbrel.session = storage.read('session')
+
+	const watcher = createWatcher({
+		umbrel,
+		check: async () => {
+			const next = job?.running ? null : await defaultDrive.check()
+			tidySoon()
+			return next
+		},
+		onInstalling: (id) => defaultDrive.markNew(id),
+		onSignedOut: () => storage.remove('session'),
+		...watch,
+	})
+	const watchIfNeeded = () => {
+		if (defaultDrive.enabled && umbrel.signedIn) watcher.start()
+		else watcher.stop()
+	}
+
+	let tidyTimer = null
+	const tidySoon = () => {
+		if (!globalThis.gc) return
+		clearTimeout(tidyTimer)
+		tidyTimer = setTimeout(() => globalThis.gc(), TIDY_MS)
+		tidyTimer.unref()
+	}
+
+	let idleTimer = null
+	const signOutWhenIdle = () => {
+		clearTimeout(idleTimer)
+		if (!umbrel.signedIn || defaultDrive.enabled) return
+		idleTimer = setTimeout(() => {
+			if (job?.running || Date.now() - lastUsed < IDLE_SIGN_OUT_MS) return signOutWhenIdle()
+			void umbrel.signOut()
+		}, Math.max(1000, lastUsed + IDLE_SIGN_OUT_MS - Date.now()))
+		idleTimer.unref()
+	}
+
+	if (defaultDrive.enabled) {
+		umbrel.session = storage.read('session')
+		watchIfNeeded()
+	}
 
 	const finishJob = () => {
 		// The person just chose where these go, so the default must not move them.
 		defaultDrive.markKnown(...job.items.map(({id}) => id))
 		job.running = false
 		lastUsed = Date.now()
+		// Changes during the job were left alone, so look once now.
+		watcher.poke()
+		tidySoon()
 	}
 
 	const runJob = async (apps, provided) => {
@@ -77,10 +120,13 @@ export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, s
 				throw new Error('Umbrel does not accept this password. Use the one for your Umbrel owner account, which is not the same as your Nextcloud password.')
 			})
 			saveSession()
+			watchIfNeeded()
+			signOutWhenIdle()
 			return {}
 		},
 		'POST /api/sign-out': async () => {
 			assertIdle()
+			watcher.stop()
 			await umbrel.signOut()
 			storage.remove('session')
 			job = null
@@ -128,7 +174,13 @@ export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, s
 			if (filesystemUuid !== null && typeof filesystemUuid !== 'string') throw new Error('Choose a drive')
 			await defaultDrive.set(filesystemUuid)
 			saveSession()
+			watchIfNeeded()
+			signOutWhenIdle()
 			return defaultDrive.status()
+		},
+		'GET /api/default-drive/activity': async () => {
+			if (!umbrel.signedIn) throw new Error('Sign in again')
+			return defaultDrive.activity()
 		},
 		'GET /api/sharing': async () => sharing.status(),
 		'POST /api/folders': async ({path}) => sharing.browse({path}),
@@ -166,47 +218,25 @@ export function createServer({umbrelUrl, pollMs, dataFolder, checkMs = 15_000, s
 		}
 		const sendJson = (status, body) => send(status, 'application/json', JSON.stringify(body))
 
-		if (request.method === 'GET' && pathname === '/') return send(200, 'text/html; charset=utf-8', page)
+		if (request.method === 'GET' && pathname === '/') return send(200, 'text/html; charset=utf-8', file('index.html'))
 		const route = routes[`${request.method} ${pathname}`]
 		if (!route) return sendJson(404, {error: 'Not found'})
 		// Other sites cannot add this header, so they cannot trigger actions here.
 		if (request.method === 'POST' && request.headers['x-drive-importer'] !== '1') return sendJson(403, {error: 'Forbidden'})
 		try {
 			const input = request.method === 'POST' ? await readJson(request) : undefined
-			if (pathname !== '/api/status') lastUsed = Date.now()
+			if (!QUIET.has(pathname)) lastUsed = Date.now()
 			sendJson(200, await route(input))
+			if (!QUIET.has(pathname)) tidySoon()
 		} catch (error) {
 			sendJson(400, {error: error.message, signedIn: umbrel.signedIn})
 		}
 	})
 
-	const idleTimer = setInterval(() => {
-		if (!job?.running && !defaultDrive.enabled && Date.now() - lastUsed > IDLE_SIGN_OUT_MS) void umbrel.signOut()
-	}, 60_000)
-	idleTimer.unref()
-
-	let checking = false
-	const checkTimer = setInterval(async () => {
-		if (checking || job?.running || !defaultDrive.enabled || !umbrel.signedIn) return
-		checking = true
-		try {
-			if (Date.now() - lastRenewed > RENEW_MS) {
-				await umbrel.mutate('user.renewToken')
-				lastRenewed = Date.now()
-			}
-			await defaultDrive.check()
-		} catch (error) {
-			// Umbrel may be restarting. The next check tries again.
-			if (!error.unreachable) console.error(error.message)
-			if (!umbrel.signedIn) storage.remove('session')
-		} finally {
-			checking = false
-		}
-	}, checkMs)
-	checkTimer.unref()
 	server.on('close', () => {
-		clearInterval(idleTimer)
-		clearInterval(checkTimer)
+		clearTimeout(idleTimer)
+		clearTimeout(tidyTimer)
+		watcher.stop()
 	})
 	return server
 }
